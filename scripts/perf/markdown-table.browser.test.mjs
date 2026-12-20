@@ -30,8 +30,8 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
     import { dict } from '@/lib/i18n/messages/en';
     import '@/index.css';
 
-    const headings = Array.from({ length: 12 }, (_, i) => 'Descriptive column ' + (i + 1));
-    const values = Array.from({ length: 12 }, (_, i) => 'Entry ' + (i + 1) + ' in the table');
+    const headings = Array.from({ length: 18 }, (_, i) => 'Descriptive column ' + (i + 1));
+    const values = Array.from({ length: 18 }, (_, i) => 'Entry ' + (i + 1) + ' in the table');
     const makeNode = () => ({ type: 'element', tagName: 'table', properties: {}, children: [] });
     const nodes = [makeNode(), makeNode(), makeNode(), makeNode(), makeNode()];
     const i18n = { locale: 'en', direction: 'ltr', locales: ['en'], setLocale() {}, label: x => x, t: key => dict[key] ?? key };
@@ -45,7 +45,7 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
       </MarkdownTable>;
     }
 
-    function renderFixture(dir = 'ltr', width = 1150, tableDir = undefined) {
+    function renderFixture(dir = 'ltr', width = 1680, tableDir = undefined) {
       flushSync(() => root.render(
         <I18nContext.Provider value={i18n}>
           <MarkdownPresentationContext.Provider value={presentation}>
@@ -85,7 +85,7 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
     await client.connect();
     await client.send('Page.enable');
     await client.send('Page.bringToFront');
-    await client.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await client.send('Emulation.setDeviceMetricsOverride', { width: 1920, height: 900, deviceScaleFactor: 1, mobile: false });
     await client.send('Page.navigate', { url: server.url });
 
     const evaluate = async (expression) => {
@@ -218,7 +218,7 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
       scroller.scrollLeft = ${to === 'end' ? '-scroller.scrollWidth' : '0'};
     })()`);
     for (const chatDir of ['ltr', 'rtl']) {
-      await evaluate(`window.renderFixture(${JSON.stringify(chatDir)}, 1150, 'rtl')`);
+      await evaluate(`window.renderFixture(${JSON.stringify(chatDir)}, 1680, 'rtl')`);
       await settle();
       const rtlTable = await metrics();
       assert.equal(rtlTable.toggle, true, JSON.stringify(rtlTable));
@@ -242,6 +242,10 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
       assert.equal(atEnd.end, null, 'the RTL end fade clears at the last column');
     }
 
+    // The RU transcript is capped at 80rem. The original fixture now fits inside it.
+    await evaluate('window.renderFixture("ltr", 1150)');
+    await settle();
+    assert.equal((await metrics()).toggle, false, 'no spare width within the default RU column');
     await evaluate('window.renderFixture("ltr", 720)');
     await settle();
     assert.equal((await metrics()).toggle, false, 'no expansion when the chat is not wider than the message');

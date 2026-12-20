@@ -329,14 +329,14 @@
 [data-message-selecting] .chat-message-column:not(.chat-message-column .chat-message-column) {
   padding-inline-start: max(
     calc(clamp(0.75rem, 2.5vw, 1rem) * var(--padding-scale, 1)),
-    min(var(--oc-message-selection-gutter), calc(var(--oc-message-selection-gutter) + 24rem - 50%))
+    min(var(--oc-message-selection-gutter), calc(var(--oc-message-selection-gutter) + 40rem - 50%))
   );
 }
 
 [data-chat-width="wider"] [data-message-selecting] .chat-message-column:not(.chat-message-column .chat-message-column) {
   padding-inline-start: max(
     calc(clamp(0.75rem, 2.5vw, 1rem) * var(--padding-scale, 1)),
-    min(var(--oc-message-selection-gutter), calc(var(--oc-message-selection-gutter) + 32rem - 50%))
+    min(var(--oc-message-selection-gutter), calc(var(--oc-message-selection-gutter) + 48rem - 50%))
   );
 }
 
@@ -344,14 +344,14 @@
   [data-message-selecting] .chat-message-column:not(.chat-message-column .chat-message-column) {
     padding-inline-start: max(
       calc(clamp(1rem, 3%, 1.5rem) * var(--padding-scale, 1)),
-      min(var(--oc-message-selection-gutter), calc(var(--oc-message-selection-gutter) + 24rem - 50%))
+      min(var(--oc-message-selection-gutter), calc(var(--oc-message-selection-gutter) + 40rem - 50%))
     );
   }
 
   [data-chat-width="wider"] [data-message-selecting] .chat-message-column:not(.chat-message-column .chat-message-column) {
     padding-inline-start: max(
       calc(clamp(1rem, 3%, 1.5rem) * var(--padding-scale, 1)),
-      min(var(--oc-message-selection-gutter), calc(var(--oc-message-selection-gutter) + 32rem - 50%))
+      min(var(--oc-message-selection-gutter), calc(var(--oc-message-selection-gutter) + 48rem - 50%))
     );
   }
 }
