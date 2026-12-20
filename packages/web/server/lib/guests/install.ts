@@ -187,7 +187,6 @@ const installCopiedGuest = async ({ source, prepare, persistPath, openchamberVer
         await removeDir(staging);
         return { ok: false, code: 'already-installed', id: inspected.guest.id };
       }
-      // Only a restored checkout can be replaced while its parked folders await cleanup.
       if (registered && await hasPendingSwap(persistPath, inspected.guest.id, destReal)
         && !await isRestoredGuestCheckout(persistPath, inspected.guest.id, destReal)) {
         return { ok: false, code: 'not-found' };
