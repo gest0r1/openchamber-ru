@@ -91,6 +91,7 @@ export const ACTION_PARAMETER_NAMES = new Map(Object.entries({
   'knowledge.delete': [...project, 'kind', 'id'],
   'knowledge.show': [...project, 'kind', 'id'],
   'notify.send': ['title', 'body', 'showWhenFocused'],
+  'notify.telegram_send': ['alias', 'text', 'file', 'caption', 'mode'],
   'render.page': ['ui', 'html', 'title', 'awaitAnswer', 'answerLater', 'share'],
   'image.generate': ['prompt', 'images', 'aspect', 'resolution', 'count', 'path'],
   'secret.run': SECRET_RUN_FIELDS,

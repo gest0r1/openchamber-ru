@@ -138,6 +138,24 @@ describe('agent tool action allowlist', () => {
     expect(executeAction).toHaveBeenCalledWith(action, input, '/work/project', {});
   });
 
+  it('only sends Telegram content from the calling session and its resolved checkout', async () => {
+    const telegramSend = vi.fn(async () => ({ delivered: true }));
+    const service = createOpenChamberControlService({ telegramSend });
+    const { runtime } = await createRuntime({
+      resolveSessionDirectory: async (id) => id === 'ses_real' ? '/repo' : null,
+      executeAction: service.execute,
+    });
+    const input = { action: 'notify.telegram_send', file: 'report.md', caption: 'Отчёт', alias: 'team', mode: 'document' };
+    const call = { tool: 'openchamber_notify', input, sessionID: 'ses_real', contextSessionId: 'other', contextDirectory: '/other' };
+    await expect(runtime.execute(call)).resolves.toMatchObject({ ok: true, data: { delivered: true } });
+    expect(telegramSend).toHaveBeenCalledWith({
+      sessionId: 'ses_real', directory: '/repo', file: 'report.md', caption: 'Отчёт', alias: 'team', mode: 'document',
+    });
+    await expect(runtime.execute({ ...call, sessionID: 'unknown' })).resolves.toMatchObject({ ok: false });
+    await expect(runtime.execute({ ...call, input: { ...input, directory: '/other' } })).resolves.toMatchObject({ ok: false });
+    expect(telegramSend).toHaveBeenCalledTimes(1);
+  });
+
   it('passes waitingOn of report.send through', async () => {
     const { runtime, executeAction } = await createRuntime();
     const input = { action: 'report.send', state: 'waiting', summary: 'Build runs', waitingFor: 'the build', minutes: 5, waitingOn: ['sh_build'] };
