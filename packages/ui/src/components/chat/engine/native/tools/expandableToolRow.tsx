@@ -311,7 +311,7 @@ export function createExpandableToolRow(input: ExpandableToolRowInput, context: 
         const guest = presentation ? renderGuestToolHeader(presentation, { input: toolInput, output, metadata }) : null;
         const detail = guest?.subtitle ?? describeOpenChamberRow(normalized, toolInput, output, t)
             ?? describeOpencodeRow(part, plainDescription, t) ?? plainDescription;
-        const displayName = guest?.title ?? script?.title ?? toolDisplayName(rowTool, t);
+        const displayName = guest?.title ?? header?.title ?? script?.title ?? toolDisplayName(rowTool, t);
         const inputDescription = descriptionString.safeParse(toolInput?.description).data;
         const justification = !guest?.subtitle && !isShellTool(tool) && !isPatchTool(tool)
             && !(descriptionPath && (isEditTool(tool) || isWriteTool(tool)))
@@ -341,7 +341,7 @@ export function createExpandableToolRow(input: ExpandableToolRowInput, context: 
         (multi ? patchIcon : icon).update(rowTool, presentation, nextContext.islands);
         syncClass(chevronContainer, `absolute inset-0 transition-opacity flex items-center justify-center ${chevronOpacity}`);
         busy.update(isActive && !isError, cn(TOOL_ROW_TITLE_CLASS, 'flex-shrink-0'), 300);
-        syncColor(title, isError ? ERROR_COLOR : DESCRIPTION_COLOR);
+        syncColor(title, isError ? ERROR_COLOR : header?.titleColor ?? DESCRIPTION_COLOR);
         syncAttribute(title, 'title', multi ? undefined : displayName);
         syncText(titleText, displayName);
 
