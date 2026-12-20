@@ -1,3 +1,4 @@
+import { removeManagedStartupOverrides } from './cli-managed-startup.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -724,15 +725,7 @@ function enableStartupService(options: StartupOptions = {}) {
 
   if (paths.platform === 'linux') {
     const service = buildSystemdUserService(options);
-    if (process.env.OPENCHAMBER_MIGRATE_MANAGED_STARTUP === '1') {
-      const directory = `${paths.servicePath}.d`;
-      for (const name of ['95-my-opencode-env.conf', '90-openchamber-runtime.conf', '90-integration-bundle.conf']) {
-        const file = path.join(directory, name);
-        if (fs.existsSync(file) && /managed-by:\s*(my-opencode|openchamber|integration-bundle)/i.test(fs.readFileSync(file, 'utf8'))) {
-          fs.unlinkSync(file);
-        }
-      }
-    }
+    removeManagedStartupOverrides(paths.servicePath);
     writeStartupEnvFile(options, { quoteValue: systemdEnvFileQuote });
     fs.mkdirSync(path.dirname(paths.servicePath), { recursive: true, mode: 0o700 });
     fs.writeFileSync(paths.servicePath, service, { mode: 0o600 });

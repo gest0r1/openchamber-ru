@@ -4,12 +4,10 @@ import { z } from 'zod';
 import type { SyncEvent } from '@/lib/opencode/events';
 import { createInputHistoryIdentity, createInputHistorySubmission, useInputHistoryStore } from './useInputHistoryStore';
 import { createDeferredSafeJSONStorage } from './utils/safeStorage';
-import type { AttachedFile } from './types/sessionTypes';
-import { toAttachedFile, toServerAttachment, type ServerQueueAttachmentInput } from './messageQueueAttachments';
+import { toServerAttachment, type ServerQueueAttachmentInput } from './messageQueueAttachments';
 import { copyQueuedMentions, type QueuedMentions } from './messageQueueMentions';
 import { isQueuedDelivered, mergeStoredQueue, retireQueuedRows } from './messageQueuePanels';
-import { broadcastOwner, readOwnerSnapshot, requestJson, serverEnqueueResponseSchema, serverSendConfigSchema, serverSessionResponseSchema, serverSessionSchema, serverTakeAllResponseSchema, serverTakeResponseSchema, sessionPath, type ScheduledQueueTask, type ServerQueueItem, type ServerQueueSession, type ServerQueueSnapshot } from './messageQueueServer';
-import type { ContextPartMetadata } from '@/lib/messages/contextParts';
+import { broadcastOwner, readOwnerSnapshot, requestJson, serverEnqueueResponseSchema, serverSessionResponseSchema, serverSessionSchema, serverTakeAllResponseSchema, serverTakeResponseSchema, sessionPath, type ServerQueueSession, type ServerQueueSnapshot } from './messageQueueServer';
 import { updateDesktopSettings } from '@/lib/persistence';
 import { captureRuntimeInstance, getRuntimeKey } from '@/lib/runtime-switch';
 import { isVSCodeRuntime } from '@/lib/desktop';
@@ -17,6 +15,8 @@ import type { RuntimeFetchOptions } from '@/lib/runtime-fetch';
 import { upstreamKeyOf, type UpstreamKey } from '@/lib/locations/location';
 import { normalizePath } from '@/lib/pathNormalization';
 import { getQueuedMessagePreview } from '@/lib/messages/queuedMessagePreview';
+import { toQueuedMessage, type QueuedContextPart, type QueuedMessage, type QueuedMessageGoal, type QueuedMessageInput, type QueuedMessageSendConfig } from './messageQueueItem';
+export type { QueuedContextPart, QueuedMessage, QueuedMessageGoal, QueuedMessageSendConfig } from './messageQueueItem';
 
 export type FollowUpBehavior = 'steer' | 'queue';
 
@@ -51,48 +51,6 @@ const normalizeFollowUpBehavior = (
 
 export const isServerOwnedMessageQueue = (): boolean => !isVSCodeRuntime();
 
-export type QueuedMessageSendConfig = z.infer<typeof serverSendConfigSchema>;
-
-export interface QueuedMessageGoal {
-    objective?: string;
-    tokenBudget: number | null;
-}
-
-export type QueuedContextPart =
-    | {
-        kind: 'context';
-        text: string;
-        metadata: ContextPartMetadata;
-        instructions?: string;
-    }
-    | {
-        kind: 'instruction';
-        text: string;
-    }
-    | { kind: 'synthetic'; text: string; id?: string };
-
-export interface QueuedMessage extends QueuedMentions {
-    id: string;
-    content: string;
-    text: string;
-    attachments?: AttachedFile[];
-    context?: QueuedContextPart[];
-    contextPreview?: string;
-    createdAt: number;
-    sendConfig?: QueuedMessageSendConfig;
-    goal?: QueuedMessageGoal;
-    scheduledTask?: ScheduledQueueTask;
-}
-
-interface QueuedMessageInput extends QueuedMentions {
-    content: string;
-    text?: string;
-    attachments?: AttachedFile[];
-    context?: QueuedContextPart[];
-    sendConfig?: QueuedMessageSendConfig;
-    goal?: QueuedMessageGoal;
-}
-
 export type MessageQueueTarget = {
     runtimeKey: string;
     directory: string;
@@ -121,24 +79,6 @@ export const parseMessageQueueKey = (key: string): MessageQueueTarget | null => 
 };
 
 const queueRowKey = (queueKey: string, id: string) => `${queueKey}\0${id}`;
-
-const toQueuedMessage = (item: ServerQueueItem): QueuedMessage => {
-    const message: QueuedMessage = {
-        id: item.id,
-        content: item.content,
-        text: item.text,
-        createdAt: item.createdAt,
-    };
-    const selection = serverSendConfigSchema.safeParse(item.sendConfig);
-    if (selection.success) message.sendConfig = selection.data;
-    if (item.goal) message.goal = item.goal;
-    if ('scheduledTask' in item) message.scheduledTask = item.scheduledTask;
-    copyQueuedMentions(item, message);
-    if (item.attachments.length > 0) message.attachments = item.attachments.map(toAttachedFile);
-    if (item.context) message.context = item.context;
-    if (item.contextPreview) message.contextPreview = item.contextPreview;
-    return message;
-};
 
 type ServerQueueItemInput = QueuedMentions & {
     content: string;
