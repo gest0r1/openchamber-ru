@@ -2,6 +2,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
+> **OpenChamber RU** uses the upstream 2.11.0 sources with OpenCode 2.6.4. For the managed Linux installation follow [my-opencode](https://github.com/gest0r1/my-opencode). Use matching, verified commits of both repositories and back up the runtime profile and database before the first start. The standalone downloads below can lag this branch.
+
 [![GitHub stars](https://img.shields.io/github/stars/openchamber/openchamber?style=flat&labelColor=100F0F&color=66800B)](https://github.com/openchamber/openchamber/stargazers)
 [![GitHub release](https://img.shields.io/github/v/release/openchamber/openchamber?style=flat&labelColor=100F0F&color=205EA6)](https://github.com/openchamber/openchamber/releases/latest)
 [![Discord](https://img.shields.io/badge/Discord-join.svg?style=flat&labelColor=100F0F&color=8B7EC8&logo=discord&logoColor=FFFCF0)](https://discord.gg/ZYRSdnwwKA)
@@ -88,7 +90,7 @@ Run a prompt once, daily, weekly, or on a cron schedule. Scheduled tasks can use
 
 ### Desktop for macOS, Windows, and Linux
 
-Download the latest release from [GitHub Releases](https://github.com/openchamber/openchamber/releases/latest). Desktop bundles the matching OpenCode CLI, so no separate OpenCode installation is required.
+Download the latest RU release from [GitHub Releases](https://github.com/gest0r1/openchamber-ru/releases/latest). Desktop bundles the matching OpenCode server, so no separate OpenCode installation is required.
 
 Or install it from a package manager:
 
@@ -216,8 +218,8 @@ MIT
 
 PR checks use GitHub-hosted runners and keep no build artifacts. `v2-linux-web-package.yml` publishes an immutable exact-SHA manifest and verified Linux web package; unchanged runtime fingerprints reuse an ancestor package.
 
-After merging to main, a successful web producer triggers the version requested in `.github/release-request.json`. The release workflow pins every platform to that producer SHA, validates package/version/checksum metadata and reuses its tarball. A published version is skipped automatically and cannot be overwritten manually. An existing draft is resumed, with all platform assets rebuilt from the requested SHA and its unpublished tag moved to that SHA. Release runs are serialized.
+The `version` field in `.github/release-request.json` is null while publication is on hold. Only set a version for an authorized release. After merging to main, a successful web producer triggers that request. The release workflow pins every platform to that producer SHA, validates package/version/checksum metadata and reuses its tarball. A published version is skipped automatically and cannot be overwritten manually. An existing draft is resumed, with all platform assets rebuilt from the requested SHA and its unpublished tag moved to that SHA. Release runs are serialized.
 
 Windows x64 installer/update manifest, Linux x64 AppImage and signed Android APK/AAB are published directly to the draft Release. Publication requires the complete verified asset inventory. Android signing uses the existing repository keystore secrets. Use the Release workflow with dry_run for desktop diagnostics. Mobile Release uploads to the matching draft by default; disable upload_github_release explicitly for one-day diagnostic artifacts. Android versionCode defaults to minutes since 2020, shared across both entrypoints.
 
-Duplicate platform smoke workflows, the old OpenCode provider smoke, upstream-only bots, store publication workflows and the unused macOS ARM build were retired. The fork keeps six workflows: web package, Release, Mobile Release, PR checks, Russian coverage and docs source. Fork releases do not send upstream website or Discord notifications. All agent entrypoints use the canonical [AGENTS.md](AGENTS.md).
+Duplicate platform smoke workflows, the old OpenCode provider smoke, upstream-only bots, store publication workflows and the unused macOS ARM build were retired. The fork also checks Russian coverage and Telegram integration. The nightly Canary publisher runs only in the upstream repository. Fork releases do not send upstream website or Discord notifications. All agent entrypoints use the canonical [AGENTS.md](AGENTS.md).
