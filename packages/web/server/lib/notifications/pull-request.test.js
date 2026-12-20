@@ -18,6 +18,12 @@ const harness = (settings = {}, visible = false) => {
 };
 
 describe('pull request notifications', () => {
+  it('uses the Russian profile locale for native and extension notifications', async () => {
+    const h = harness({ locale: 'ru' });
+    await h.runtime.notifyPullRequest({ item, event: 'checks-failed' });
+    expect(h.native.mock.calls[0][0].title).toBe('Проверки PR не прошли');
+    expect(h.channels.mock.calls[0][0].notification.title).toBe('Проверки PR не прошли');
+  });
   it('uses the same native, UI, push and extension channels as session notifications', async () => {
     const h = harness();
     await h.runtime.notifyPullRequest({ item, event: 'checks-failed' });

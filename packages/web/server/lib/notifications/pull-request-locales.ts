@@ -6,6 +6,7 @@ interface PullRequestNotificationTitles {
 }
 
 const titles: PullRequestNotificationTitles = {
+  ru: { merged: 'Изменения из PR приняты', closed: 'PR закрыт', removed: 'PR удалён из очереди на слияние', 'checks-failed': 'Проверки PR не прошли' },
   en: { merged: 'Pull request merged', closed: 'Pull request closed', removed: 'Pull request no longer waiting to merge', 'checks-failed': 'Pull request checks failed' },
   de: { merged: 'Pull Request gemergt', closed: 'Pull Request geschlossen', removed: 'Pull Request wartet nicht mehr auf den Merge', 'checks-failed': 'Pull-Request-Prüfungen fehlgeschlagen' },
   fr: { merged: 'Pull request fusionnée', closed: 'Pull request fermée', removed: 'La pull request n\'attend plus la fusion', 'checks-failed': 'Échec des vérifications de la pull request' },

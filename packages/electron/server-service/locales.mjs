@@ -40,6 +40,9 @@ const SERVER_SERVICE_LOCALE_DICTIONARIES = {
   'pt-BR': {
     quitAndStop: 'Sair e parar o servidor',
   },
+  ru: {
+    quitAndStop: 'Выйти и остановить сервер',
+  },
   tr: {
     quitAndStop: 'Çık ve sunucuyu durdur',
   },

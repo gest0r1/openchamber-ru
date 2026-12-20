@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { serverServiceLabel } from './server-service/locales.mjs';
 
 import {
   CONTEXT_MENU_LABEL_DICTIONARIES,
@@ -34,6 +35,7 @@ test('normalizeMenuLocale keeps translated locales and defaults everything else 
   assert.equal(normalizeMenuLocale('uk'), 'uk');
   assert.equal(normalizeMenuLocale('ru'), 'ru');
   assert.equal(menuLabel('ru', 'newSession'), 'Новая сессия');
+  assert.equal(serverServiceLabel('ru', 'quitAndStop'), 'Выйти и остановить сервер');
   assert.equal(normalizeMenuLocale('pt-BR'), 'pt-BR');
   assert.equal(normalizeMenuLocale('xx'), 'en');
   assert.equal(normalizeMenuLocale(undefined), 'en');

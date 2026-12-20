@@ -3,6 +3,7 @@ import { getLocaleDirection } from '../ui/src/lib/i18n/runtime.ts';
 
 const titles = {
   "en": "Install update",
+  "ru": "Установка обновления",
   "de": "Update installieren",
   "fr": "Installer la mise à jour",
   "nl": "Update installeren",
