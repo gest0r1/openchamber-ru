@@ -40,21 +40,22 @@
       "sources": ["packages/ui/src/components/sections/usage/UsagePage.tsx", "packages/ui/src/components/sections/usage/UsageSidebar.tsx"],
       "what": "Without the Claude Code integration, its usage page gives the terminal sign-in command, including when the integration catalog cannot be read.",
       "reach": "Settings > Usage > Claude.",
-      "proof": "Claude with nothing connected shows Provider not configured and no command; with the catalog blocked the signed-out warning and claude auth login command appear.",
+      "proof": "The signed-out warning and claude auth login command appear; selecting another provider removes that command.",
       "scenarios": [
         {
           "id": "command",
           "kind": "path",
-          "title": "Claude with no provider connected asks to connect it and offers no sign-in command",
+          "title": "Claude without its plugin offers the CLI sign-in command only on its own page",
           "steps": [
             {"do": "open"},
             {"do": "click", "on": "sidebar.settings"},
             {"do": "click", "on": "settings.searchResult", "text": "Usage", "exact": true, "timeout": 60},
             {"do": "click", "on": "usage.provider", "text": "Claude"},
-            {"do": "see", "on": "usage.heading", "text": "Claude usage"},
-            {"do": "see", "on": "usage.message", "text": "Provider not configured", "exact": true},
-            {"do": "gone", "on": "usage.message", "text": "Not signed in to Claude Code"},
-            {"do": "gone", "on": "usage.command"}
+            {"do": "see", "on": "usage.message", "text": "Not signed in to Claude Code"},
+            {"do": "see", "on": "usage.command", "text": "claude auth login", "exact": true},
+            {"do": "click", "on": "usage.provider", "text": "Codex"},
+            {"do": "gone", "on": "usage.command"},
+            {"do": "see", "on": "usage.message", "text": "Provider not configured", "exact": true}
           ]
         },
         {

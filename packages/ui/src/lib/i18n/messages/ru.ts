@@ -943,7 +943,7 @@ export const dict: import('./en').LocaleDictionary = {
   'sessions.sidebar.session.export.dialog.confirm': "Экспортировать",
   'sessions.sidebar.session.status.active': "Сессия активна",
   'sessions.sidebar.session.status.unread': "Непрочитанные обновления",
-  'sessions.sidebar.session.status.failed': "Последний поворот не удался",
+  'sessions.sidebar.session.status.failed': "Не удалось получить последний ответ",
   'sessions.sidebar.session.status.backgroundSubagent': "Субагент работает в фоне",
   'sessions.sidebar.session.status.backgroundCommand': "Команда выполняется в фоне",
   'sessions.sidebar.session.status.backgroundImage': "Изображение создаётся в фоне",
