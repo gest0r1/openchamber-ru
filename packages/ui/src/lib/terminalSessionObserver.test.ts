@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test';
 import { Window } from 'happy-dom';
 import type { TerminalAPI, TerminalServerSession } from './api/types';
+import { controlStreamSilenceLimitMs } from './controlStreamHeartbeat';
 import { observeTerminalSessions } from './terminalSessionObserver';
 import { useTerminalStore } from '@/stores/useTerminalStore';
 
@@ -8,6 +9,7 @@ let browser: Window;
 const descriptors = new Map<string, PropertyDescriptor | undefined>();
 const cleanups: Array<() => void> = [];
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+type EventProperties = { spaceId?: string; nodeId?: string };
 class MockEventSource {
   static CLOSED = 2;
   static instances: MockEventSource[] = [];
@@ -15,11 +17,11 @@ class MockEventSource {
   onmessage: ((event: { data: string }) => void) | null = null;
   close() { this.readyState = MockEventSource.CLOSED; }
   constructor(_url: string) { MockEventSource.instances.push(this); }
-  emit(type: string) { this.onmessage?.({ data: JSON.stringify({ type, properties: {} }) }); }
+  emit(type: string, properties: EventProperties = {}) { this.onmessage?.({ data: JSON.stringify({ type, properties }) }); }
 }
 
 beforeEach(() => {
-  browser = new Window({ url: 'http://localhost' });
+  browser = new Window({ url: 'https://server.test' });
   MockEventSource.instances = [];
   for (const [key, value] of Object.entries({ window: browser, document: browser.document, navigator: browser.navigator, EventSource: MockEventSource })) {
     descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
@@ -61,7 +63,7 @@ test('a failed invalidation retries with bounded backoff on a connected stream a
   const retries: Array<{ delay: number; run: () => void }> = [];
   const timer = spyOn(globalThis, 'setTimeout').mockImplementation(Object.assign((...parameters: Parameters<typeof setTimeout>) => {
     const [callback, delay, ...args] = parameters;
-    if (delay && delay >= 2000 && delay <= 60_000 && delay !== 45_000) {
+    if (delay && delay >= 2000 && delay <= 60_000 && delay !== controlStreamSilenceLimitMs()) {
       retries.push({ delay, run: () => callback(...args) });
       return original(() => {}, 0);
     }
@@ -228,6 +230,26 @@ test('one global request serves 100 directories and an all-directory consumer', 
   expect(seen.get('all')).toEqual([running]);
 });
 
+test('a directory in a space or on another machine is listed on that server, not from this computer\'s listing', async () => {
+  const source = createTerminal();
+  const space = '/spaces/a1b2c3d4e5f6/repo';
+  const machine = '/nodes/f0f00f5875a1/home/me/repo';
+  const runOn = (cwd: string): TerminalServerSession => ({ ...running, sessionId: `run-${cwd}`, cwd });
+  source.terminal.listSessions = async directory => {
+    source.reads.push(directory);
+    return directory ? [runOn(directory)] : [running];
+  };
+  const seen = new Map<string, TerminalServerSession[]>();
+  for (const directory of ['/repo', space, machine]) {
+    cleanups.push(observeTerminalSessions(source.terminal, directory, () => new Map(), result => seen.set(directory, result.sessions)));
+  }
+  await tick();
+  expect([...source.reads].sort()).toEqual(['', machine, space]);
+  expect(seen.get('/repo')).toEqual([running]);
+  expect(seen.get(space)).toEqual([runOn(space)]);
+  expect(seen.get(machine)).toEqual([runOn(machine)]);
+});
+
 test('rejects a replaced runtime response and refreshes the new runtime', async () => {
   const source = createTerminal();
   let resolvePending: (sessions: TerminalServerSession[]) => void = () => {};
@@ -242,4 +264,27 @@ test('rejects a replaced runtime response and refreshes the new runtime', async 
   await tick();
   expect(seen).toEqual([[]]);
   expect(calls).toBe(2);
+});
+
+test('a remote terminal change refreshes every watched directory on that server only', async () => {
+  const source = createTerminal();
+  const space = '/spaces/a1b2c3d4e5f6/repo';
+  const spaceWorktree = '/spaces/a1b2c3d4e5f6/worktree';
+  const machine = '/nodes/0f0f0f0f0f0f/home/me/repo';
+  for (const directory of ['/repo', space, spaceWorktree, machine]) {
+    cleanups.push(observeTerminalSessions(source.terminal, directory, () => new Map(), () => {}));
+  }
+  await tick();
+  const stream = MockEventSource.instances[0];
+  const readsAfter = async (properties?: EventProperties) => {
+    source.reads.length = 0;
+    stream.emit('openchamber:terminal-sessions-changed', properties);
+    await tick();
+    return [...source.reads].sort();
+  };
+  expect(await readsAfter({ spaceId: 'a1b2c3d4e5f6' })).toEqual([space, spaceWorktree]);
+  expect(await readsAfter({ nodeId: '0f0f0f0f0f0f' })).toEqual([machine]);
+  expect(await readsAfter({ nodeId: 'invalid' })).toEqual([]);
+  expect(await readsAfter({ spaceId: 'a1b2c3d4e5f6', nodeId: '0f0f0f0f0f0f' })).toEqual([]);
+  expect(await readsAfter()).toEqual(['', machine, space, spaceWorktree]);
 });

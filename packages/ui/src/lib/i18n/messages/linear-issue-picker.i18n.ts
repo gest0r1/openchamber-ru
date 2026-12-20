@@ -10,11 +10,6 @@ export const linearIssuePickerI18n = {
     'chat.workStatus.linkedIssues.openTrackerItem': '{identifier} in {provider} openen',
     'session.newWorktree.actions.startFromTrackerItem': 'Starten vanuit {provider}-issue',
   },
-  ru: {
-    'chat.chatInput.actions.linkTrackerItem': 'Привязать задачу {provider}',
-    'chat.workStatus.linkedIssues.openTrackerItem': 'Открыть {identifier} в {provider}',
-    'session.newWorktree.actions.startFromTrackerItem': 'Задача {provider}',
-  },
   de: {
     'chat.chatInput.actions.linkTrackerItem': '{provider}-Issue verknüpfen',
     'chat.workStatus.linkedIssues.openTrackerItem': '{identifier} in {provider} öffnen',
@@ -79,5 +74,20 @@ export const linearIssuePickerI18n = {
     'chat.chatInput.actions.linkTrackerItem': 'קשר Issue מ-{provider}',
     'chat.workStatus.linkedIssues.openTrackerItem': 'פתח את {identifier} ב-{provider}',
     'session.newWorktree.actions.startFromTrackerItem': 'Issue מ-{provider}',
+  },
+  it: {
+    'chat.chatInput.actions.linkTrackerItem': 'Collega issue {provider}',
+    'chat.workStatus.linkedIssues.openTrackerItem': 'Apri {identifier} in {provider}',
+    'session.newWorktree.actions.startFromTrackerItem': "Un'issue {provider}",
+  },
+  gl: {
+    "chat.chatInput.actions.linkTrackerItem": "Vincular unha issue de {provider}",
+    "chat.workStatus.linkedIssues.openTrackerItem": "Abrir {identifier} en {provider}",
+    "session.newWorktree.actions.startFromTrackerItem": "Comezar dende unha issue de {provider}",
+  },
+  ru: {
+    'chat.chatInput.actions.linkTrackerItem': "Привязать задачу {provider}",
+    'chat.workStatus.linkedIssues.openTrackerItem': "Открыть {identifier} в {provider}",
+    'session.newWorktree.actions.startFromTrackerItem': "Задача {provider}",
   },
 } as const;

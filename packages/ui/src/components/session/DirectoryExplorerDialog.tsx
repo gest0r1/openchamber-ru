@@ -3,10 +3,10 @@ import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
 import {
   GLOBAL_IDENTITY_ID,
   activeIdentityFor,
-  isSshRemoteUrl,
+  isSshRemoteUrl, accountReachesRemote,
   proposeIdentityForHost,
   instanceSshHostsFrom,
-  remoteTraits,
+  remoteTraits, repositoryRemoteTraits,
   type RemoteTraits,
   selectableIdentities,
   identityAccountConnected,
@@ -460,7 +460,7 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
   const identityRemote = React.useMemo((): RemoteTraits | null => {
     if (isCloneMode) return cloneRemoteUrl.trim() ? remoteTraits(cloneRemoteUrl) : null;
     if (!existingPrimaryRemote) return null;
-    const fetchTraits = remoteTraits(existingPrimaryRemote.fetch.displayUrl);
+    const fetchTraits = repositoryRemoteTraits(existingPrimaryRemote);
     return { ...fetchTraits, https: existingPrimaryRemote.https, ssh: existingPrimaryRemote.ssh };
   }, [isCloneMode, cloneRemoteUrl, existingPrimaryRemote]);
   const identityHost = identityRemote?.host ?? null;
@@ -489,7 +489,7 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
     if (!selectedGitIdentity) return null;
     const https = cloneRemoteUrl.trim().startsWith('https://');
     const transport = identityTransport(selectedGitIdentity);
-    if (transport === 'account' && selectedGitIdentity.account && https) {
+    if (transport === 'account' && selectedGitIdentity.account && accountReachesRemote(selectedGitIdentity.account.instance, cloneRemoteUrl)) {
       return { transportMode: 'managed', credentialAccount: selectedGitIdentity.account };
     }
     if (transport === 'ssh' && selectedGitIdentity.sshCredentialId && isSshRemoteUrl(cloneRemoteUrl)) {

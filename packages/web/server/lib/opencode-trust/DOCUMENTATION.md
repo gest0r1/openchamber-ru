@@ -23,7 +23,10 @@ asks again when that configuration changes.
 - `index.ts` decides per request (`refusalFor`) and serves
   `GET`/`POST /api/opencode/trust` (`handleRoute`) for every runtime.
 - `fetch-guard.ts` puts the same decision in front of every request the
-  server process sends OpenCode itself.
+  server process sends OpenCode itself. A caller that registers
+  its init with `noticeWhenSent` is told when the guard hands that request
+  on, so it can tell a request refused or still waiting on folder trust from
+  one sent.
 - `session-directory.ts` names the folder of a session whose route runs in
   the session's own location.
 
@@ -38,8 +41,10 @@ configuration, `{env:…}`/`{file:…}` value and counted allow. `source` is tha
 file's path relative to the assessed folder, `name` is the plugin spec, server
 name, variable, file path or the agent an allow belongs to (`''` for every
 agent), and `detail` is the command or the `action resource` an allow covers.
-The fingerprint hashes `kind`, `source`, `name`, `detail` and a content hash,
-so a change to anything the prompt showed asks again.
+The fingerprint hashes `kind`, the source identity, `name`, `detail` and a
+content hash. The source identity is usually `source`. Eligible findings in a
+shared file use its discovery path and real path, so different checkout
+depths can show different relative paths for the same approval.
 
 Session admission also uses this prompt before registering an unknown host
 destination as a project. A configuration that runs nothing or whose current
@@ -55,9 +60,12 @@ Where the check runs:
 | Web, desktop, hosted and Capacitor mobile | UI through the server proxy | `opencode/proxy.js` middleware |
 | Same server | server features with their own clients | `guardOpenCodeFetch`, installed over `globalThis.fetch` in `server/index.js` |
 | VS Code | webview through the extension bridge | `vscode/src/bridge-proxy-runtime.ts`, same answers file |
+| VS Code | extension-host features with their own clients | per-caller checks in `vscode/src/opencodeTrust.ts` (`assertOpenCodeDirectoryTrusted`, `checkOpenCodeDirectoryTrust`, `guardProjectStartCommandSource`) used by `bridge-small-model-runtime.ts`, `bridge-git-special-runtime.ts`, `scmCommitMessage.ts`, `bridge-settings-runtime.ts`, `opencodeAuth.ts`, `opencodeStatusProbes.ts`, and `extension.ts` |
 | An OpenCode the user runs on their own | not through OpenChamber | none; OpenCode itself has no trust prompt |
 
 ## Invariants
+
+- Every new VS Code extension-host caller that sends a directory-scoped request to OpenCode must check trust through `vscode/src/opencodeTrust.ts` (or use a guarded fetch), because the extension host does not wrap `globalThis.fetch`.
 
 - A request that names a folder (`x-opencode-directory`, `?directory=`,
   `location[directory]`) or acts on a session reaches OpenCode only when that
@@ -89,10 +97,16 @@ Where the check runs:
   routes, such as a form's reply and cancel, run in the folder the request
   names, so only that folder is checked. A lookup of `global` answers 400, which would refuse
   every reply to such a form.
-- Trust is per repository: every worktree of one repository shares the
-  answers, and a worktree whose configuration differs from every trusted one
-  asks. The latest 20 fingerprints per repository are kept, so switching
-  between branches that each carry trusted plugins does not ask again.
+- The trust store keeps the latest 20 fingerprints per repository. Sharing
+  by source identity requires a verified checkout. For linked worktrees,
+  the `.git` pointer must resolve under the repository's canonical
+  `.git/worktrees` directory, and `commondir` and the `gitdir` backlink must
+  identify the repository and checkout. Unverified links and primary
+  checkouts with separate Git directories keep checkout-relative fingerprints.
+- A folder under a Chats root (`ownFolderRoots`, on the server and in VS
+  Code) that is not inside a repository opens without asking. A repository
+  cloned into a chat folder, or a Chats root placed inside a repository, is
+  checked as usual.
 - The projects already in the user's list when the check first runs are
   trusted as they are, once (`seeded` in the answers file). OpenCode ran
   their configuration before the check existed, so a prompt for each would
@@ -103,13 +117,16 @@ Where the check runs:
   and one that takes over 2 seconds (a network share that stopped answering)
   is left out and asks when opened.
 - The walk reads `opencode.json(c)` at every level from the folder up to the
-  filesystem root and stops below the user's home. A level that is one of
+  filesystem root and stops below the user's home, compared by real path so a
+  home reached through a symbolic link (`/home` -> `/var/home`) stops it. A level that is one of
   OpenCode's global configuration directories is skipped, because OpenCode
   reads no project configuration there; those directories, `~/.opencode`,
   `OPENCODE_CONFIG` and `OPENCODE_CONFIG_CONTENT` supply only the user's own
   rules. A folder that is one of them has nothing to assess, and a folder that
   does not exist has no fingerprint and is trusted, as OpenCode cannot open it
-  either.
+  either. A config that exists but cannot be read is listed for review, as
+  its content is unknown, and rules out sharing a fingerprint across checkout
+  depths.
 - Agent files are read from `agent/` and `agents/` including subfolders, and
   from `mode/` and `modes/` at that level only, skipping `node_modules`,
   `.git`, `.venv`, `venv` and `__pycache__` as OpenCode's scan does
@@ -180,6 +197,51 @@ its turn arrives, so the first saved answer also opens unchanged worktrees
 without another confirmation. Already-trusted requests bypass the prompt queue;
 a failed assessment still leaves its folder closed.
 
+### Why checkout depth can change the path shown without changing the approval
+
+Permission patterns and fully qualified shell paths need no checkout-relative
+lookup. When all findings qualify and the scan finds only known,
+checkout-independent settings, an inherited source uses its absolute
+discovery path and real path. A checkout's own configuration keeps its
+checkout-relative source, so a tracked config approved in the primary also
+opens every linked checkout with the same file. When a linked checkout nested
+inside the primary discovers the primary's root or `.opencode` configuration
+as an ancestor, that file gets the source the primary shows at the same depth,
+so the primary's approval covers it. A source whose real path cannot be
+resolved stays specific to the assessed folder.
+
+A linked checkout nested inside the primary (`repo/.worktrees/x`) with its
+own tracked copy of the primary's root config sees that config twice:
+OpenCode walks every ancestor and loads both files, the checkout's last. A
+finding from the primary's root level (`opencode.json(c)` and anything under
+its `.opencode/`) that the checkout's own files repeat exactly, at the source
+the primary shows at the same depth and with the same content hash, is left
+out of the fingerprint: it starts or allows nothing the checkout's copy does
+not. Anything else from the primary's level stays in, so a changed or extra
+finding on either side asks again. A plugin or unreadable config without a
+content hash is never treated as a repeat. This applies whatever the
+findings are, unlike the depth-independent sharing above, because the
+repeated finding is already in the fingerprint under its own source.
+
+Plain `worktree.directory` resolves from the primary checkout. Known
+remote-only `mcp.servers` with absolute HTTP URLs and no machine-value
+substitutions can also share this approval. Local servers and unknown
+options can depend on the checkout, so they
+keep checkout-relative fingerprints. Relative skill roots and configured
+command templates also keep those fingerprints. OpenCode looks for shell
+blocks after expanding command arguments.
+
+An older approval for a source that now uses its discovery and real paths
+needs one new answer. The old hash did not record which file was approved.
+
+### Why a symlinked folder has its own approval
+
+OpenCode walks the ancestors of the requested path, so a symlink can bring in
+different configuration. The refusal and approval use that path. The digest
+binds it to its target and source files, and documents the scan cannot fully
+assess still require review. Repository lookup and cache invalidation use the
+resolved directory.
+
 ### Why a gate in OpenChamber and not a setting in OpenCode
 
 OpenCode 2.1 has no per-folder trust: the only switch,
@@ -213,6 +275,17 @@ neither plain YAML nor OpenCode's colon fallback reads, since OpenCode may
 still read what these parsers reject. A `{env:…}` or `{file:…}` token after
 `//` on a line does not count, because OpenCode leaves it unsubstituted.
 
+### Why command approvals include the launch configuration
+
+The settings reader resolves `mcp.servers` over legacy `mcp` entries by
+name. The assessment also counts legacy commands without a type. MCP,
+language server and formatter items display the command but hash the
+structured entry. A change to argument boundaries, the working directory
+or the environment can change what runs even when the displayed text matches.
+Remote MCP substitutions also bind the approval to the server entry, so
+changing the destination or headers asks again. Environment and header
+values stay out of the prompt and the trust store.
+
 ### Why an allow counts only against the user's own rules
 
 OpenCode allows everything by default, so a repository allow changes nothing
@@ -241,7 +314,12 @@ own hash. The local files a plugin's scripts import, and the files those
 import, are hashed into the plugin's hash, along with every local import that
 names no file yet. A plugin that imports nothing local keeps the hash of its
 own content, so answers given before imports were followed still hold.
-Package imports are left out: `node_modules` is installed, not committed.
+Package names are not resolved. Files inside a plugin directory, including
+vendored dependencies, count by content. Each file is read once per plugin,
+with non-script files hashed in chunks. A shared file or byte limit would
+let earlier files reduce a later source file to its size. The scan fails
+if a listed file cannot be read. Local `file:` URLs use the platform's
+file URL decoder for escaped paths and Windows drives.
 
 An import is resolved the way Bun resolves a plugin's import, since Bun is the
 runtime OpenCode loads plugins with: the literal path first, then the same
@@ -266,6 +344,16 @@ Levels from the user's home up hold the user's own setup and OpenCode's global
 configuration, which no repository writes. Counting them would ask about the
 user's own plugins in every project.
 
+### Why chat folders open without a prompt
+
+The prompt guards against code a cloned repository or a pull request brings
+along. OpenChamber creates every chat folder itself, empty, under the user's
+own data folder, so nothing in it or above it came from someone else, and
+anything written into it later came from an agent in the user's own session,
+which can run commands anyway. Asking there protected nothing and broke
+scheduled runs in Chats: each run gets a new folder, nobody is there to
+answer, and an answer keyed by folder never carried to the next run.
+
 ### Why the server guards `fetch` globally
 
 Server features call OpenCode with folders the UI hands them, each through a
@@ -288,11 +376,10 @@ it keeps its own middleware.
   or absolute path. Package imports, `tsconfig` path aliases, computed import
   specifiers and files a plugin reads and evaluates itself are not, so a
   change behind one of them does not ask again.
-- A plugin folder past 500 files or 16 MB is hashed by path and size beyond
-  that budget, and its imports are followed within a budget of the same size.
-  The budget keeps a huge vendored tree from stalling the check, so a change
-  past it that keeps a file's size goes unnoticed.
+- Large vendored plugin trees take longer to assess. The walk skips `.git`
+  and does not descend through directory links. Literal imports through
+  those links still count.
 - A configuration entry whose shape the parser does not recognize is left out
   of the fingerprint, because it starts nothing in the shapes OpenCode reads
   (`config/normalize.ts`: a plugin name, a `[name, options]` tuple or a
-  `{ package }` object, and command arrays of strings).
+  `{ package }` object, and commands as strings or arrays of strings).

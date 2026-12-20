@@ -1,3 +1,4 @@
+import { accountsEnabled } from '../server/lib/openchamber-account/endpoint.js';
 import fs from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
@@ -24,8 +25,6 @@ import {
   parseArgs,
   showHelp,
   showControlHelp,
-  showStartupHelp,
-  showConnectUrlHelp,
   showTunnelHelp,
   generateCompletionScript,
   findClosestMatch,
@@ -41,6 +40,8 @@ import { modelsCommand } from './lib/commands-models.js';
 import { projectsCommand } from './lib/commands-projects.js';
 import { createUpdateCommand } from './lib/commands-update.js';
 import { createConnectUrlCommand } from './lib/commands-connect-url.js';
+import { createHostCommand } from './lib/commands-host.js';
+import { showConnectUrlHelp, showHostHelp, showStartupHelp } from './lib/cli-help.js';
 import { createLifecycleCommands } from './lib/commands-lifecycle.js';
 import { createServeCommand } from './lib/commands-serve.js';
 import { createTunnelCommand, isValidTunnelDoctorResponse, shouldDisplayTunnelQr } from './lib/commands-tunnel.js';
@@ -162,14 +163,14 @@ function missingEnvDependency(name: string) {
   };
 }
 
-async function checkOpenCodeCLI(onNotice?: (notice: CliNotice) => void) {
+async function checkOpenCodeCLI(onNotice?: (notice: CliNotice) => void): Promise<string | undefined> {
   if (process.env.OPENCODE_BINARY) {
     const override = resolveExplicitBinary(process.env.OPENCODE_BINARY);
     if (override) {
       process.env.OPENCODE_BINARY = override;
       return override;
     }
-    const message = `OPENCODE_BINARY="${process.env.OPENCODE_BINARY}" is not an executable file. Falling back to PATH lookup.`;
+    const message = `OPENCODE_BINARY="${process.env.OPENCODE_BINARY}" is not an executable file. Falling back to default OpenCode lookup.`;
     if (onNotice !== undefined) {
       onNotice({ level: 'warning', code: 'OPENCODE_BINARY_INVALID', message });
     } else {
@@ -177,13 +178,22 @@ async function checkOpenCodeCLI(onNotice?: (notice: CliNotice) => void) {
     }
   }
 
+  const envRuntime = createOpenCodeEnvRuntime({
+    state: {},
+    normalizeDirectoryPath: missingEnvDependency('normalizeDirectoryPath'),
+    readSettingsFromDiskMigrated: missingEnvDependency('readSettingsFromDiskMigrated'),
+  });
+  const canUseBundled = () => envRuntime.isBundledOpenCodePath(envRuntime.resolveOpencodeCliPath());
+  if (canUseBundled()) {
+    return undefined;
+  }
+
   let resolvedFromPath = searchPathFor('opencode');
   if (!resolvedFromPath) {
-    createOpenCodeEnvRuntime({
-      state: {},
-      normalizeDirectoryPath: missingEnvDependency('normalizeDirectoryPath'),
-      readSettingsFromDiskMigrated: missingEnvDependency('readSettingsFromDiskMigrated'),
-    }).applyLoginShellEnvSnapshot();
+    envRuntime.applyLoginShellEnvSnapshot();
+    if (canUseBundled()) {
+      return undefined;
+    }
     resolvedFromPath = searchPathFor('opencode');
   }
   if (resolvedFromPath) {
@@ -219,6 +229,8 @@ const connectUrlCommand = createConnectUrlCommand({
   serveCommand,
 });
 
+const hostCommand = createHostCommand({ serveCommand, checkOpenCode: () => checkOpenCodeCLI(() => undefined) });
+
 const updateCommand = createUpdateCommand({
   importFromFilePath,
   packageManagerPath: fileURLToPath(new URL('../server/lib/package-manager.js', import.meta.url)),
@@ -229,6 +241,8 @@ const commands = {
   serve: serveCommand,
 
   'connect-url': connectUrlCommand,
+
+  host: hostCommand,
 
   stop: lifecycleCommands.stop,
 
@@ -295,6 +309,8 @@ async function main() {
       showStartupHelp();
     } else if (command === 'connect-url') {
       showConnectUrlHelp();
+    } else if (command === 'host' && accountsEnabled()) {
+      showHostHelp();
     } else if (command === 'schedule') {
       await commands.schedule(options, 'help');
     } else if (command === 'session') {

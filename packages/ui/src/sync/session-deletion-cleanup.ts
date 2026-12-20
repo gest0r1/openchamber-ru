@@ -1,11 +1,13 @@
 import { getRuntimeKey } from '@/lib/runtime-switch';
 import { clearChatDraft, createChatDraftIdentity } from '@/lib/chatDraftPersistence';
 import { createMessageQueueTarget, isServerOwnedMessageQueue, useMessageQueueStore } from '@/stores/messageQueueStore';
+import { retireQueuedRows } from '@/stores/messageQueuePanels';
 import { createInputHistoryIdentity, useInputHistoryStore } from '@/stores/useInputHistoryStore';
 import { useSessionFoldersStore } from '@/stores/useSessionFoldersStore';
 import { useInlineCommentDraftStore } from '@/stores/useInlineCommentDraftStore';
 import { useSessionMultiSelectStore } from '@/stores/useSessionMultiSelectStore';
 import { useSessionTabsStore } from '@/stores/useSessionTabsStore';
+import { forgetCachedTranscript } from './transcript-cache';
 
 export const cleanupPersistedSessionState = (identity: {
   runtimeKey: string;
@@ -17,7 +19,10 @@ export const cleanupPersistedSessionState = (identity: {
   const queueTarget = createMessageQueueTarget(identity.sessionId, identity.directory, identity.runtimeKey);
   if (queueTarget) {
     if (isServerOwnedMessageQueue()) useMessageQueueStore.getState().forgetQueue(queueTarget);
-    else useMessageQueueStore.getState().clearQueue(queueTarget);
+    else {
+      retireQueuedRows(useMessageQueueStore.getState().getQueueForTarget(queueTarget).map(({ id }) => id));
+      useMessageQueueStore.getState().clearQueue(queueTarget);
+    }
   }
   useSessionFoldersStore.getState().removeSessionEverywhere(identity.runtimeKey, identity.sessionId);
   useSessionMultiSelectStore.getState().removeMany([identity.sessionId]);
@@ -27,4 +32,5 @@ export const cleanupPersistedSessionState = (identity: {
   if (inputHistoryIdentity) useInputHistoryStore.getState().clearSession(inputHistoryIdentity);
   const chatDraftIdentity = createChatDraftIdentity(identity.runtimeKey, identity.directory, identity.sessionId);
   if (chatDraftIdentity) clearChatDraft(chatDraftIdentity, true);
+  void forgetCachedTranscript(identity.runtimeKey, identity.sessionId);
 };

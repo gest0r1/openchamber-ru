@@ -8,8 +8,12 @@
 # holds the PR's head owner, branch and tip for finish.sh. When several PRs
 # are worked at once, give each its own pair, such as
 #   TRIAGE_WT=/tmp/triage/wt-<N> TRIAGE_STATE=/tmp/triage/st-<N>
-# A missing worktree is created detached at origin/main, with node_modules
-# linked to the main checkout's, so no install runs.
+# A missing worktree is created detached at origin/main. Dependencies are
+# installed inside it after the merge, from Bun's cache in seconds: links to the
+# main checkout's node_modules would resolve the workspace packages
+# (@openchamber/web and the rest) to the main checkout, so tests would run the
+# PR's files against main's code. Links left by older runs are removed.
+# TRIAGE_SKIP_INSTALL=1 leaves installation to the caller.
 #
 # An existing worktree is reset for the new PR only when nothing in it would be
 # lost: no uncommitted change and no commit that finish.sh has not pushed.
@@ -19,6 +23,18 @@
 # (conflicts resolved once, not per commit) and pr<N>-head at the PR's tip.
 # Prints CLEAN or CONFLICTS plus the conflicted files.
 set -u
+fingerprint() {
+  local index files
+  index=$(git ls-files -s | git hash-object --stdin) || return 1
+  files=$(git diff --binary --no-ext-diff | git hash-object --stdin) || return 1
+  [ -z "$(git ls-files --others --exclude-standard)" ] || return 1
+  echo "$index $files"
+}
+if [ "$1" = --fingerprint ]; then
+  set -eo pipefail
+  fingerprint
+  exit
+fi
 WT=${TRIAGE_WT:-/tmp/triage/wt}
 STATE=${TRIAGE_STATE:-/tmp/triage}
 REPO=openchamber/openchamber
@@ -28,11 +44,6 @@ if [ ! -e "$WT/.git" ]; then
   main_checkout=$(dirname "$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-dir)")
   git -C "$main_checkout" fetch -q origin
   git -C "$main_checkout" worktree add -q --detach "$WT" origin/main || exit 1
-  ln -s "$main_checkout/node_modules" "$WT/node_modules"
-  for dir in "$main_checkout"/packages/*/node_modules; do
-    pkg=$(basename "$(dirname "$dir")")
-    [ -d "$WT/packages/$pkg" ] && ln -s "$dir" "$WT/packages/$pkg/node_modules"
-  done
 fi
 cd "$WT" || exit 1
 if [ "${TRIAGE_DISCARD:-}" != 1 ]; then
@@ -65,4 +76,16 @@ else
   echo CONFLICTS
   git diff --name-only --diff-filter=U
 fi
+find . -maxdepth 3 -name node_modules -type l -exec rm {} +
+if [ "${TRIAGE_SKIP_INSTALL:-}" != 1 ]; then
+  bun install --frozen-lockfile > "$STATE/install.log" 2>&1 \
+    || echo "INSTALL FAILED: see $STATE/install.log (rerun bun install after resolving bun.lock)"
+fi
 echo "$owner:$branch maintainerCanModify=$mcm"
+if [ -n "${TRIAGE_PREPARATION:-}" ]; then
+  set -eo pipefail
+  base=$(git rev-parse HEAD)
+  fingerprint=$(fingerprint)
+  printf '%s %s %s\n' "$TRIAGE_PREPARATION" "$base" "$fingerprint" > "$STATE/prepared.tmp"
+  mv "$STATE/prepared.tmp" "$STATE/prepared.txt"
+fi

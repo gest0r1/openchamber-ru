@@ -1,16 +1,8 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useSyncExternalStore } from 'react';
 import { providerLogoUploadSupported } from '@/lib/customProviderLogos';
 import { guestProviderLogoOf } from '@/lib/guests/provider-logos';
+import { getCachedProviderLogo, subscribeProviderLogo } from '@/lib/providerLogoCache';
 import { useUIStore } from '@/stores/useUIStore';
-
-type LogoSource = 'local' | 'remote' | 'none';
-
-interface UseProviderLogoReturn {
-    src: string | null;
-    onError: () => void;
-    hasLogo: boolean;
-    isBundled: boolean;
-}
 
 const loadLocalLogoModules = (): Record<string, string> => {
     try {
@@ -43,6 +35,36 @@ const LOGO_ALIAS = new Map<string, string>([
     ['copilot', 'github-copilot'],
 ]);
 
+const BRAND_LOGO_ALIAS = new Map<string, string>([
+    ['glm', 'zhipuai-coding-plan'],
+    ['zhipu-ai', 'zhipuai-coding-plan'],
+    ['grok', 'xai'],
+    ['x-ai', 'xai'],
+    ['kimi', 'kimi-for-coding'],
+    ['moonshotai', 'kimi-for-coding'],
+    ['moonshot-ai', 'kimi-for-coding'],
+    ['minimax', 'minimax-coding-plan'],
+    ['minimax-cn', 'minimax-cn-coding-plan'],
+    ['bailian', 'bailian-coding-plan'],
+    ['z-ai', 'zai'],
+    ['lm-studio', 'lmstudio'],
+    ['open-router', 'openrouter'],
+    ['mistral-ai', 'mistral'],
+    ['perplexity-ai', 'perplexity'],
+    ['together-ai', 'togetherai'],
+    ['hugging-face', 'huggingface'],
+    ['fireworks', 'fireworks-ai'],
+    ['deepseek-ai', 'deepseek'],
+    ['cohere-ai', 'cohere'],
+]);
+
+const REMOTE_LOGO_ALIAS = new Map<string, string>([
+    ['kimi-for-coding', 'moonshotai'],
+    ['alibaba-token-plan-cn', 'alibaba-token-plan'],
+]);
+
+const aliasOf = (id: string, withBrands: boolean) => LOGO_ALIAS.get(id) ?? (withBrands ? BRAND_LOGO_ALIAS.get(id) : undefined);
+
 const normalizeProviderId = (providerId: string | null | undefined) => {
     return (providerId ?? '')
         .toLowerCase()
@@ -52,7 +74,7 @@ const normalizeProviderId = (providerId: string | null | undefined) => {
         .replace(/\s+/g, '-');
 };
 
-const buildLogoCandidates = (providerId: string | null | undefined) => {
+const buildLogoCandidates = (providerId: string | null | undefined, withBrands = true) => {
     const normalized = normalizeProviderId(providerId);
     if (!normalized) {
         return [] as string[];
@@ -60,32 +82,25 @@ const buildLogoCandidates = (providerId: string | null | undefined) => {
 
     const compact = normalized.replace(/[^a-z0-9_\-./:]/g, '');
     const primary = compact.split(/[/:]/)[0] || compact;
-    const prefixAlias = compact.startsWith('exe-') ? 'exe-dev' : undefined;
-    const candidates = [prefixAlias, LOGO_ALIAS.get(compact), LOGO_ALIAS.get(primary), compact, primary]
+    const prefixAlias = compact.startsWith('exe-') ? 'exe-dev' : compact.startsWith('gocode-') ? 'gocode' : undefined;
+    const candidates = [prefixAlias, aliasOf(compact, withBrands), aliasOf(primary, withBrands), compact, primary]
         .filter((value): value is string => Boolean(value && value.length > 0));
 
     return [...new Set(candidates)];
 };
 
-export const providerLogoIds = (providerId: string): string[] => [providerId, ...buildLogoCandidates(providerId)];
+export const providerLogoIds = (providerId: string): string[] => [providerId, ...buildLogoCandidates(providerId, false)];
 
-const resolveProviderLogoSrc = (providerId: string | null | undefined): string | null => {
-    const candidates = buildLogoCandidates(providerId);
-    const localResolvedId = candidates.find((candidate) => LOCAL_PROVIDER_LOGO_MAP.has(candidate)) ?? null;
-    const localLogoSrc = localResolvedId ? LOCAL_PROVIDER_LOGO_MAP.get(localResolvedId) ?? null : null;
-    if (localLogoSrc) {
-        return localLogoSrc;
-    }
-
-    const remoteResolvedId = candidates[0] ?? null;
-    return remoteResolvedId ? `https://models.dev/logos/${remoteResolvedId}.svg` : null;
+const remoteLogoIdOf = (candidates: readonly string[]): string | null => {
+    const first = candidates[0];
+    return first ? REMOTE_LOGO_ALIAS.get(first) ?? first : null;
 };
 
 const preloadProviderLogo = (providerId: string | null | undefined): void => {
     if (typeof Image === 'undefined') return;
     if (providerId && providerLogoUploadSupported() && useUIStore.getState().customProviderLogos[providerId]) return;
     if (providerId && guestProviderLogoOf(providerLogoIds(providerId))) return;
-    const src = resolveProviderLogoSrc(providerId);
+    const { localLogoSrc: src } = providerLogoSources(providerId);
     if (!src || PRELOADED_LOGO_SRCS.has(src)) return;
 
     PRELOADED_LOGO_SRCS.add(src);
@@ -111,44 +126,36 @@ for (const [path, url] of Object.entries(localLogoModules)) {
     }
 }
 
-export function useProviderLogo(providerId: string | null | undefined): UseProviderLogoReturn {
+export function providerLogoSources(providerId: string | null | undefined) {
     const candidates = buildLogoCandidates(providerId);
     const localResolvedId = candidates.find((candidate) => LOCAL_PROVIDER_LOGO_MAP.has(candidate)) ?? null;
-    const remoteResolvedId = candidates[0] ?? null;
-    const hasLocalLogo = Boolean(localResolvedId);
-    const localLogoSrc = localResolvedId ? LOCAL_PROVIDER_LOGO_MAP.get(localResolvedId) ?? null : null;
+    const remoteResolvedId = remoteLogoIdOf(candidates);
+    return {
+        localLogoSrc: localResolvedId ? LOCAL_PROVIDER_LOGO_MAP.get(localResolvedId) ?? null : null,
+        remoteLogoSrc: remoteResolvedId ? `https://models.dev/logos/${remoteResolvedId}.svg` : null,
+    };
+}
 
-    const [source, setSource] = useState<LogoSource>(hasLocalLogo ? 'local' : 'remote');
+const useCachedProviderLogo = (url: string | null) => {
+    const subscribe = useCallback(
+        (listener: () => void) => (url ? subscribeProviderLogo(url, listener) : () => undefined),
+        [url],
+    );
+    const getSnapshot = useCallback(() => (url ? getCachedProviderLogo(url) : null), [url]);
+    return useSyncExternalStore(subscribe, getSnapshot, () => null);
+};
 
-    useEffect(() => {
-        setSource(hasLocalLogo ? 'local' : 'remote');
-    }, [hasLocalLogo, localResolvedId, remoteResolvedId]);
+export function useProviderLogo(providerId: string | null | undefined, enabled = true) {
+    const { localLogoSrc, remoteLogoSrc } = providerLogoSources(providerId);
+    const [failedLocalLogo, setFailedLocalLogo] = useState<string | null>(null);
+    useEffect(() => { setFailedLocalLogo(null); }, [providerId]);
 
-    const handleError = useCallback(() => {
-        setSource((current) => (current === 'local' && hasLocalLogo ? 'remote' : 'none'));
-    }, [hasLocalLogo]);
-
-    if (!localResolvedId && !remoteResolvedId) {
-        return { src: null, onError: handleError, hasLogo: false, isBundled: false };
-    }
-
-    if (source === 'local' && localLogoSrc) {
-        return {
-            src: localLogoSrc,
-            onError: handleError,
-            hasLogo: true,
-            isBundled: true,
-        };
-    }
-
-    if (source === 'remote' && remoteResolvedId) {
-        return {
-            src: `https://models.dev/logos/${remoteResolvedId}.svg`,
-            onError: handleError,
-            hasLogo: true,
-            isBundled: false,
-        };
-    }
-
-    return { src: null, onError: handleError, hasLogo: false, isBundled: false };
+    const bundledSrc = localLogoSrc === failedLocalLogo ? null : localLogoSrc;
+    const cachedSrc = useCachedProviderLogo(enabled && !bundledSrc ? remoteLogoSrc : null);
+    const src = bundledSrc ?? cachedSrc;
+    return {
+        src,
+        isBundled: bundledSrc !== null,
+        onError: () => setFailedLocalLogo(bundledSrc),
+    };
 }

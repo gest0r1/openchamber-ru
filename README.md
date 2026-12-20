@@ -1,5 +1,7 @@
 # <picture><source media="(prefers-color-scheme: dark)" srcset="docs/references/badges/openchamber-logo-dark.svg"><img src="docs/references/badges/openchamber-logo-light.svg" width="32" height="32" align="absmiddle" /></picture> OpenChamber
 
+English | [简体中文](README.zh-CN.md)
+
 [![GitHub stars](https://img.shields.io/github/stars/openchamber/openchamber?style=flat&labelColor=100F0F&color=66800B)](https://github.com/openchamber/openchamber/stargazers)
 [![GitHub release](https://img.shields.io/github/v/release/openchamber/openchamber?style=flat&labelColor=100F0F&color=205EA6)](https://github.com/openchamber/openchamber/releases/latest)
 [![Discord](https://img.shields.io/badge/Discord-join.svg?style=flat&labelColor=100F0F&color=8B7EC8&logo=discord&logoColor=FFFCF0)](https://discord.gg/ZYRSdnwwKA)
@@ -7,11 +9,13 @@
 
 <a href="https://www.blacksmith.sh/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/references/badges/blacksmith-dark.svg"><img src="docs/references/badges/blacksmith-light.svg" height="28" alt="CI powered by Blacksmith" /></picture></a>
 
-## Run agent work. Keep control. Ship from anywhere.
+## The home for coding agents
 
-**OpenChamber is an open-source workspace for running and reviewing AI coding work on desktop, web, VS Code, and mobile.**
+**Work with one agent or coordinate dozens. Choose your models, run on your own machines and pick up where you left off from any device.**
 
-Start agent work, see what changed, and take it through review and release. Your projects and sessions remain available when you switch devices or step away.
+Open a project and ask an agent to trace a bug. Review its proposed fix line by line, compare it with another model's approach or pick up the same conversation on your phone.
+
+OpenChamber is open source. The desktop and web apps include OpenCode. If you already use Claude Code, connect your local CLI through [Claude Agent](https://docs.openchamber.dev/integrations/#claude-code). There's also a [VS Code extension](packages/vscode/README.md).
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/references/desktop_dark.png"><img src="docs/references/desktop_light.png" alt="OpenChamber desktop app"></picture>
 
@@ -29,6 +33,10 @@ Start agent work, see what changed, and take it through review and release. Your
 </details>
 
 ## What you can do with OpenChamber
+
+### Let a lead manage part of your project
+
+A [lead](https://docs.openchamber.dev/leads/) directs other agents, checks their work and decides what to tackle next. For example: "Make uploads resume after a restart. Have one agent reproduce the failure and another fix it. Show me the passing test. Ask before changing the API."
 
 ### Goals that continue on their own
 
@@ -82,6 +90,13 @@ Run a prompt once, daily, weekly, or on a cron schedule. Scheduled tasks can use
 
 Download the latest release from [GitHub Releases](https://github.com/openchamber/openchamber/releases/latest). Desktop bundles the matching OpenCode CLI, so no separate OpenCode installation is required.
 
+Or install it from a package manager:
+
+```bash
+brew install --cask openchamber          # macOS
+winget install OpenChamber.OpenChamber   # Windows
+```
+
 The nightly build of `main` is in the [Canary release](https://github.com/openchamber/openchamber/releases/tag/canary). Tomorrow's release, available tonight.
 
 Linux releases come for x86_64 and ARM64 as a `.deb` (Debian, Ubuntu), an `.rpm` (Fedora, openSUSE) and an AppImage. The packages install OpenChamber into the app menu, and in-app updates ask for your password to install the new package:
@@ -110,7 +125,7 @@ Join the iOS beta on [TestFlight](https://testflight.apple.com/join/5ek6GU1E). F
 
 ### CLI for Web and PWA
 
-Requires Node.js 24.14+. CLI/Web and VS Code use your installed [OpenCode CLI](https://opencode.ai).
+Requires Node.js 24.14+. CLI/Web bundles the matching OpenCode server (no separate OpenCode installation required). VS Code uses your installed [OpenCode CLI](https://opencode.ai).
 
 ```bash
 version=$(curl -fsSL https://api.github.com/repos/gest0r1/openchamber-ru/releases/latest | sed -nE 's/.*"tag_name": *"v([^"]+)".*/\1/p')
@@ -132,12 +147,29 @@ openchamber update
 
 OpenChamber binds to localhost by default. Use `--lan` only on a trusted network and protect browser access with `--ui-password`.
 
+### Docker
+
+Each release publishes `ghcr.io/openchamber/openchamber` for Linux x86_64 and ARM64, with OpenCode included. The container listens beyond itself, so it needs a UI password:
+
+```bash
+docker run -d --name openchamber -p 127.0.0.1:3000:3000 \
+  -e OPENCHAMBER_UI_PASSWORD=be-creative-here \
+  -v openchamber-config:/home/openchamber/.config \
+  -v openchamber-data:/home/openchamber/.local \
+  -v openchamber-ssh:/home/openchamber/.ssh \
+  -v openchamber-workspaces:/home/openchamber/workspaces \
+  ghcr.io/openchamber/openchamber:latest
+```
+
+Open `http://localhost:3000`. The volumes keep settings, sessions, the SSH key and your projects when you replace the container. To pin a release, use its version as the tag, for example `:2.8.0`.
+
 ## Guides
 
 Go deeper with the OpenChamber guides:
 
 - [Quick start](packages/docs/content/docs/quickstart.mdx)
 - [Installation](packages/docs/content/docs/install.mdx)
+- [Build instructions](CONTRIBUTING.md#getting-started)
 - [Connect devices](packages/docs/content/docs/connect-devices.mdx)
 - [Private Relay](packages/docs/content/docs/private-relay.mdx)
 - [Multi-run](packages/docs/content/docs/multi-run.mdx)
@@ -161,7 +193,7 @@ OpenChamber is an independent project and is not affiliated with the OpenCode te
 
 ## Contributing
 
-Bug fixes are welcome as PRs that link their bug report. Features and behavior changes start as a [feature request](https://github.com/openchamber/openchamber/issues/new?template=feature_request.yml), and building starts once it is marked `accepted`. Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a PR; it has the setup, the review contract, and what happens to a PR without a linked issue. Documentation authoring guidance lives in [`packages/docs`](packages/docs/README.md).
+Bug fixes are welcome as PRs that link their bug report. For a feature or behavior change, the surest way is a [feature request](https://github.com/openchamber/openchamber/issues/new?template=feature_request.yml) first; once it is marked `accepted`, a PR is welcome. Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a PR; it has the setup and the review contract. Documentation authoring guidance lives in [`packages/docs`](packages/docs/README.md).
 
 Bugs go to [issues](https://github.com/openchamber/openchamber/issues/new/choose). Questions go to [Q&A discussions](https://github.com/openchamber/openchamber/discussions/categories/q-a).
 

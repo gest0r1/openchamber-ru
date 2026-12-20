@@ -7,9 +7,12 @@ Owns agents waiting on what an extension's service follows
 the `openchamber` tool's `wait.start` with a source (`<extension id>/<wait id>`)
 and arguments, then ends its turn: the call only subscribes. This module keeps
 the wait, asks the service at `/waits/check` on the type's interval whether it
-fired, and wakes the session with one synthetic message when it did. One wake
-ends the wait. `wait.stop` ends one or every wait of the calling session,
+fired, and wakes the session with one synthetic message when it did. A
+`complete` answer removes the wait without a message. `wait.stop` ends one or
+every wait of the calling session, and
 `wait.list` names the session's waits and every source it may start one on.
+A stopped wait whose type asked to hear about stops tells its service once,
+after the removal is saved (`/waits/stop`).
 
 It also owns the one source that is not an extension's: the built-in `timer`
 (`wait.start` with `source: "timer"`, `args: { minutes }`). The host keeps it
@@ -22,6 +25,29 @@ actions `wait.list`, `wait.start`, `wait.stop`, always for the calling
 session), reconciled on every extension activation and deactivation
 (`onExtensionWaitsChanged` in `server-frame/feature-routes-runtime.js`), stopped
 by `server-frame/shutdown-runtime.js` in the same tick as guest admission closes.
+
+It owns a second built-in source, `script` (`wait.start` with `source:
+"script"`, `args: { code, minutes, hours? }`, in `builtin-waits.ts` and
+`script-wait.ts`): the agent's Code Mode script runs every `minutes` without a
+model, for up to `hours` (24 by default, at most 168), and the session wakes
+with the text the script returns. The script runs as an OpenCode automation
+the host creates for the session (`POST /api/experimental/automation`, a code
+action with an `every` trigger and `expires`); this module checks that
+automation at least once a minute (more often than a long script interval, so
+a wake is not an interval late) and delivers the wake like any other.
+OpenCode before 2.4 cannot run such a script: `wait.list` offers `script`
+only when `GET /api/info` names 2.4.0 or newer, and `wait.start` refuses it
+with the version otherwise.
+
+A script wait owns its automation for its whole life. Every way the wait ends
+deletes it: the wake delivered, the wait ended, `wait.stop`, the session
+deleted (also while the start is still creating it) or archived (checked
+before each check). A delete that fails, and a crash before it, leave an
+automation behind; the next check pass and every start list the automations
+named `OpenChamber script wait <owner>` and delete those no stored wait
+names, once they are five minutes old so a start in flight keeps its own.
+`<owner>` comes from this server's data directory, so two OpenChamber
+servers on one OpenCode never delete each other's.
 
 The extension's service is reached through `../guests/service.js`
 (`proxyGuestServiceRequest`), with the guest proxy's own grant, pause and
@@ -51,38 +77,83 @@ request, and each wait request carries that same idle stop.
   `service` and `wake` may start or keep a wait (`isWaitProvider`). `wake` is
   approved for the declared wait ids (`../guests/grant-scope.js`), so a
   version that adds one is unapproved until the dialog runs again.
-- A wait never ends silently while the agent may still count on it, and never
-  hangs forever. These end it with a wake whose `outcome` is `ended` and says
-  why: a paused or removed extension, a withdrawn approval, a type the package
-  no longer declares, a check entry for it that does not parse, and six hours
-  in which every check of it failed. Six hours separates a service that is
-  down for a while from one that is broken. `wait.stop`, `session.deleted` and an
-  archived session end it without one. A full store refuses `wait.start`
+- These end the wait with a wake whose `outcome` is `ended` and says why:
+  a paused or removed extension, a
+  withdrawn approval, a type the package no longer declares, a check entry for
+  it that does not parse, and six hours in which every check of it failed. Six
+  hours separates a service that is down for a while from one that is broken.
+  A check entry with `complete: true` ends only that wait, with no wake: the
+  service says there is nothing to report. The serialized removal checks that
+  the wait is still current and pending. If reconciliation has already ended
+  it, the scheduled `ended` notice still goes out. `wait.stop`,
+  `session.deleted` and an archived session also end a wait without a wake.
+  A full store refuses `wait.start`
   (409) and never evicts a wait: an evicted wait would end without telling its
   agent.
 - A check answer whose envelope does not parse is a failed check: no wait
   fires and no state moves, and the type is asked again after its interval
   doubled per consecutive failure, up to ten minutes. Inside a good envelope
-  each entry is read on its own, so one malformed entry ends only its wait.
-  A catalog that cannot be read is never an empty catalog. One check timer
-  serves the earliest due wait, and a type has at most one check in flight: a
+  each entry is read on its own, so one malformed entry ends only its wait. A
+  `fired: false` entry may carry a `label` (1 to 80 trimmed characters, as on
+  a start) that renames the wait for the rest of its life, with or without
+  `state`; an entry that leaves it out keeps the current label. A label change
+  is saved and broadcast as a wait change, and never wakes the session. A
+  completion is final and carries no other field; an entry that mixes
+  `complete` with `fired`, `summary`, `state` or `label` is malformed, not a
+  completion. A catalog that cannot be read is never an empty catalog. One
+  check timer serves the earliest due wait, and a type has at most one check in flight: a
   wait being checked is left out of the timer and reschedules when its answer
   is in. A run marks the waits it will check before its first await, so a run
   that a stop, a start or a wake schedules meanwhile cannot check them twice.
+- An explicit stop tells a service its wait was stopped, and only for a wait
+  whose type currently declares `stop: true`: the composer's Stop/Stop All
+  route (`DELETE /api/extension-waits/sessions/:sessionID`) and the agent's
+  `wait.stop` both send one `/waits/stop`. Automatic cleanup is silent:
+  workflow cleanup passes `{ notify: false }`, and a delivered wake, a check
+  that ended the wait, a deleted or archived session and expiry tell no one.
+  The notice goes to the wait's original `guestId` only, re-read from the
+  active catalog with the same type id, so a paused, removed or changed
+  provider is never told and the notice is never forwarded to another
+  extension. It is posted after the removal is on disk, once per wait
+  actually removed (overlapping stops still send one notice), without
+  retries, and a failed or unreachable service changes nothing about the
+  local stop.
 - The extension's text sits inside an `<openchamber-wait source="…">`
   envelope that names the extension and says the words are its own; `<` and
   `>` are removed from the summary, the label and the title, and the SDK caps
   the summary at `WAIT_SUMMARY_MAX`.
-- Delivery follows `../pr-watch`: never into a running turn, while running
-  subagents and workflow agents do not hold it (see pr-watch's decision), one wake at a time per session, the message id minted and
-  persisted before the first attempt, OpenCode's 409 counts as delivered, 404
-  ends the wait, eight failed attempts give up. A wake that comes due while an
-  attempt is in flight, or while the session's turn runs, is kept and tried at
-  that attempt's end or on the session's idle event. Attempts are spaced by
-  `QUIET_MS` (500 ms) because idle events arrive in bursts around a turn
-  boundary, and a wake just delivered must first show as a running turn. The
-  id is saved before the send because a second attempt would otherwise mint
-  another and OpenCode would admit the wake twice.
+- Delivery follows `../pr-watch`: a wake is sent as soon as it fires, into a
+  running turn too (see pr-watch's decision), one wake at a time per session,
+  the message id minted and persisted before the first attempt, OpenCode's 409
+  counts as delivered, 404 ends the wait, eight failed attempts give up. A
+  wake that comes due while an attempt is in flight is tried at that
+  attempt's end. Attempts are spaced by `QUIET_MS` (500 ms). The id is saved
+  before the send because a second attempt would otherwise mint another and
+  OpenCode would admit the wake twice. When wired to a hub that exposes
+  `isConnected()`, wake delivery, script checks, and orphan collection wait
+  until OpenCode connects. Restored extension waits whose service declares
+  `provides: ["opencode"]` keep their due time and defer checks until
+  connection. Local timers and independent extension providers still check
+  offline. Each hub `connect` resets `deliveryFailures`,
+  reschedules checks, triggers orphan collection, and arms waking waits
+  immediately.
+
+A wait may belong to a workflow trigger instead of a session
+(`../workflows/DOCUMENTATION.md`, *Triggers*): its `sessionID` is the
+trigger's own id. Before a wake is posted, `routeWake` (given by the server)
+is asked; it takes a trigger's wake and the wait ends as if delivered, and a
+throw is retried like a failed delivery. The server answers "not archived" for
+such an id. The extension sees that id as the wait's session.
+
+After a completion's removal is saved, `onComplete` tells the workflow
+runtime which owner to re-arm. A failed removal, a stop, or a completion that
+loses to reconciliation does not call it. A completion sends no wake or
+`/waits/stop` notice.
+
+Each batch applies its fired and pending results before waiting for any
+completion writes. The check does not wait for the workflow's replacement
+request, so a slow service start cannot hold up delivery of a fired result
+or give reconciliation time to replace it with an ended notice.
 
 ## Persistence
 
@@ -96,7 +167,7 @@ server was down fires on the next start. A malformed file is moved aside, one
 unreadable wait is dropped alone, a failed read keeps writes off until a load
 succeeds. Writes run one at a time.
 
-A start, a removal (stop, delivered wake, deleted or archived session) and a
+A start, a removal (stop, completion, delivered wake, deleted or archived session) and a
 wake's message id count only once they are on disk: a write that fails undoes
 the change in memory and broadcasts the list as it was, with the revision
 raised again so a snapshot that showed the change is replaced. So a failed
@@ -106,7 +177,9 @@ saved during delivery is retried like a failed delivery, and no message goes
 out under an id that is not saved. A removal that fails also reschedules the
 checks and a pending wake, since a check or wake that came due while the write
 was pending saw the waits gone. A fired or ended check stays in memory when
-its write fails; the next write catches the file up.
+its write fails; the next write catches the file up. A completion is a removal
+like a stop: if its write fails, the wait stays in memory and on screen, still
+waiting, and the next check asks the service again.
 
 At most 200 waits, 20 per session, refused with 409 and never evicted. A start
 holds its place under both caps from the check until the wait is in or
@@ -134,9 +207,9 @@ passed.`), not quoted as an extension's words.
 The revision starts from the clock at load, so it keeps rising across a
 restart even when the file is behind the last run (a write that failed, a
 corrupt file moved aside); clients drop anything older than what they
-applied. Every change a client can see (a start, a stop, a wait turning
-`waking`, a wake delivered) bumps the revision and broadcasts
-`openchamber:extension-waits.updated` `{ revision, sessionID, waits[] }` on
+applied. Every change a client can see (a start, a stop, a wait's label
+changing, a wait turning `waking`, a wake delivered) bumps the revision and
+broadcasts `openchamber:extension-waits.updated` `{ revision, sessionID, waits[] }` on
 the control stream, `waits` being the session's whole list. Saving a wake's
 message id or a new `state` is not such a change. The UI projection is
 `packages/ui/src/sync/extension-waits.ts`.
@@ -202,11 +275,48 @@ An agent that started a wait ended its turn believing a message will come.
 replaced. Ending with a wake that says why lets the agent decide what to do
 instead of waiting forever.
 
+### Why a completed wait sends nothing
+
+`complete` means the service has nothing the agent must act on: the wait's
+purpose ended without an event. Waking the session would spend a turn on
+"nothing happened", and the `ended` wake would say the wait was cut short and
+invite a restart. The service chooses completion itself; a wait the service can
+no longer follow still wakes, as above. A completed wait disappears as a stop
+does, so `wait.list` and the composer row show it gone at once.
+
 ### Why the delivery is a copy of pr-watch's for now
 
 `../dispatch-results`, `../pr-watch` and this module share the same delivery
 rules. Moving them into one module changes two shipped runtimes, so it is its
 own change; until then this copy follows pr-watch line for line.
+
+### Why the script runs as an OpenCode automation and not in OpenChamber
+
+Running a script with tools and no model is OpenCode's Code Mode, and
+OpenChamber has no executor of its own for it. An OpenCode code automation
+runs exactly that on a trigger, with the session's permission rules, a
+30-second and 32 KB cap per run, and state kept between runs. OpenCode 2.6
+removed the default execution limit, so we set `timeout` on creation from
+2.6 onward. Earlier versions enforce 30 seconds themselves. The script is
+wrapped (`wrapScript`) so the agent writes a plain check: its own `return`
+ends a run, a non-empty string or `{ wake }` becomes OpenCode's `done` with
+the wake text in `state.wake`, and `{ state }` is kept under `state.s`. A
+throw ends the automation with the error in `state.error`, because OpenCode
+retries a failed run after a minute and the next run could cover the
+failure before the host reads it. The
+automation never sends to the session itself: OpenCode's `send` steers the
+session directly, past this module's delivery rules, so the host reads
+`state.wake` when the automation is done and wakes the session the usual
+way.
+
+OpenCode creates an automation from a plugin or over HTTP without anyone
+present, so each permission the script needs is settled by the session's
+rules alone: an `allow` passes, and an `ask` refuses the script with
+OpenCode's own words, which `wait.start` passes on. OpenChamber's
+permission auto-accept never sees that request. A run that throws ends the
+wait with its error, because the next run fails the same way and the agent
+can fix the script. The text a script returns reaches the agent escaped
+(`&lt;` for `<`), and unchanged in the wake's metadata.
 
 ### Why the timer is a source of this runtime and not an extension or a runtime of its own
 
@@ -234,3 +344,12 @@ Extension waits already allow several per session, up to the 20-wait cap, and
 each one shows in `wait.list` and the composer row with a Stop. Replacing the
 session's running timer, as watching the same pull request again replaces
 its watch, would end a wait the agent still counts on without a wake.
+
+### Why the guidance limits when to start another wait
+
+A background subagent or an `ownWork` session with result delivery wakes its
+parent with its result. Telling the parent to wait again after every wake led
+it to arm redundant timers. The `wait.start` description, timer reply and
+fired-wake footer say to start another wait only for something still pending
+that will not wake the session itself. A child report leaves running timers in
+place; they may be waiting on an independent event.

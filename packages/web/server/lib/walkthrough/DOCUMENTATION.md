@@ -90,8 +90,16 @@ alongside the walkthrough and matches ids to ids. Two implementations of the
 same hash would have to agree byte-for-byte forever, and the first one to drift
 would silently mis-anchor every stop.
 
-An id is `<scope>:<path>:<sha1(header + body)[:8]>`, with a `-2`, `-3`, … suffix
-for byte-identical hunks repeated inside one file.
+An id is `<scope>:<key>:<sha1(header + body)[:8]>`, with a `-2`, `-3`, … suffix
+for byte-identical hunks repeated inside one file. The key is git's text for the
+file's name (`caf\303\251.ts` for `café.ts`, see `../git/DOCUMENTATION.md`).
+Each hunk also carries it as `fileKey`, and the panel groups a file's hunks and
+counts the files of a step by it, because two files can show the same name.
+
+The optional `legacyPath` records the earlier parser's exact spelling for
+migration. It is sent only for a readable file with a unique mapping across
+the diff, including files with no hunks. A rename, copy or conflicting
+spelling leaves the earlier record alone.
 
 The model never sees an id. The digest gives every hunk a request-local alias
 (`h1`, `h2`, …), which costs fewer tokens than an id and cannot be plausibly
@@ -208,6 +216,11 @@ so the user can pick a roomier model. A walkthrough written against a silently
 clipped diff is confidently wrong in a way no reader can detect, which is worse
 than no walkthrough.
 
+Readiness and generation hold the prompt to the same limits (`small-model`,
+*Prompt shape*). A provider that still refuses it as too long ends in the same
+`409`, without sizes. That refusal is not a schema refusal: it triggers no
+schema-free retry and is not remembered against the model.
+
 ## Generated files
 
 `generated.js` excludes tool-produced files — lockfiles, minified bundles,
@@ -271,7 +284,7 @@ blocked walkthrough writes this setting too, so recovering from a refusal never
 silently changes the model behind commit messages.
 
 A settings or `opencode.json` `small_model` override can still name a provider
-with no usable login (neither `auth.json` nor `provider.<id>.options.apiKey`).
+with no usable login (OpenCode's catalog reports the model as not enabled).
 `describeSmallModel` reports that as `hasLogin: false`, readiness refuses with
 `reason: 'no-provider-login'` and omits the unusable model so the panel cannot
 present it as selected, and generation maps the same code to HTTP 401. The UI
@@ -344,14 +357,18 @@ work.
 Providers that do not declare the capability sometimes reject the schema at
 request time (a plain `400`, or Alibaba/Qwen's "'messages' must contain the word
 'json'"). A rejected request shape is not a dead end, so a `4xx` on a schema
-request triggers exactly one retry with the schema moved into the prompt and the
-tolerant parser handling the result. Only if *that* fails to yield usable JSON is
+request that OpenCode reports as `invalid_request` triggers exactly one retry
+with the schema moved into the prompt and the tolerant parser handling the
+result. Only if *that* fails to yield usable JSON is
 `structured-output-unsupported` reported — at which point it is a real capability
 problem the user can fix by switching model.
 
-The refusal is then remembered per `provider/model` and the fallback goes first
-from then on. Without that, every generation on such a provider pays for a call
-whose failure is already known. The memory is process-lifetime only on purpose:
+Once the fallback yields a walkthrough, the refusal is remembered per `provider/model`
+and the fallback goes first from then on. Without that, every generation on such
+a provider pays for a call whose failure is already known. A rate limit, a
+rejected login or a content filter says nothing about the schema: it fails at
+once and is not remembered, and neither is a request refused with and without
+the schema. The memory is process-lifetime only on purpose:
 a provider that gains structured-output support should not need a settings
 change to be tried again, and one wasted first attempt after a restart is cheap.
 
@@ -475,7 +492,7 @@ files never reach the model and carry none.
 Opening the panel is a `GET` that runs the whole git pipeline, so it is kept as
 cheap as the data allows:
 
-- Untracked files come from `listUntrackedPaths` (a plain `ls-files`) rather
+- Untracked files come from `listUntrackedPaths` (`ls-files -z`) rather
   than `getStatus`, which also computes ahead/behind, diff stats, and merge
   state — roughly 180ms of work for an answer this module discards.
 - Their diffs go through `getUntrackedDiffs`, which resolves the repository once

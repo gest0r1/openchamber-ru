@@ -93,6 +93,27 @@ describe('resolveComposerReferences', () => {
         expect(result.references).toEqual([]);
         expect(result.failures).toEqual([{ key: 'github:acme/app~5', label: '#5', error: 'Discussion not found' }]);
     });
+
+    test('attaches an item listed across a folder through the repository it was listed from', async () => {
+        const through: string[] = [];
+        const unexpected = () => Promise.reject(new Error('not read for a discussion'));
+        const nested = { ...context, directory: '/multi/app', accountId: 'work' };
+        const result = await resolveComposerReferences([{ source: 'repository', reference: discussion, includeDiff: false, directory: nested.directory }], {
+            sourceControl: {
+                issueGet: unexpected, issueComments: unexpected, changeRequestContext: unexpected,
+                referenceDetail: async (read) => {
+                    through.push(`${read.directory} ${read.accountId}`);
+                    return { connected: true, detail };
+                },
+            },
+            context: null,
+            contextOf: (directory) => (directory === nested.directory ? nested : null),
+            readTrackerDetail: unexpected,
+            trackerName: () => '',
+        });
+        expect(result.failures).toEqual([]);
+        expect(through).toEqual(['/multi/app work']);
+    });
 });
 
 describe('resolveReferenceLink', () => {
@@ -252,5 +273,32 @@ describe('portal conversion through an extension', () => {
         } finally {
             fetch.mockRestore();
         }
+    });
+});
+
+describe('resolveReferenceLink for a tracker item', () => {
+    const unexpected = () => Promise.reject(new Error('not read for a tracker item'));
+    const sourceControl = { issueGet: unexpected, issueComments: unexpected, changeRequestContext: unexpected, referenceDetail: unexpected };
+    const item = {
+        provider: 'ext-jira', id: 'j-7', identifier: 'PROJ-7', title: 'Broken', url: 'https://jira.alias.example/browse/PROJ-7',
+        state: { id: 's', name: 'Open', category: 'todo' as const },
+    };
+
+    test('carries the site the server verified, not the origin of the link it was pasted as', async () => {
+        const asked: Array<string | undefined> = [];
+        const reference = await resolveReferenceLink(
+            { source: 'tracker', provider: 'ext-jira', identifier: 'PROJ-7', instance: 'https://jira.alias.example' },
+            { sourceControl, context, readTrackerDetail: async (_provider, _id, instance) => { asked.push(instance); return { ...item, instance: 'https://a.example.com' }; }, trackerName: () => 'Jira' },
+        );
+        expect(asked).toEqual(['https://jira.alias.example']);
+        expect(reference).toMatchObject({ kind: 'tracker-item', identifier: 'PROJ-7', instance: 'https://a.example.com' });
+    });
+
+    test('a built-in tracker item the server reads without a site stays without one', async () => {
+        const reference = await resolveReferenceLink(
+            { source: 'tracker', provider: 'linear', identifier: 'ENG-12', instance: 'https://linear.app' },
+            { sourceControl, context, readTrackerDetail: async () => ({ ...item, provider: 'linear', identifier: 'ENG-12' }), trackerName: () => 'Linear' },
+        );
+        expect(reference && 'instance' in reference).toBe(false);
     });
 });

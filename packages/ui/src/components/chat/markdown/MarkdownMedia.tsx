@@ -203,7 +203,7 @@ function OwnedImage({
   React.useEffect(() => {
     const element = ref.current;
     if (!owner || !drawn || !element || !gallery) return;
-    return owner.addGallery({ source, filename: name, element, resolve: () => url?.startsWith('data:') ? Promise.resolve(url) : owner.resolve(source, false, true), load: () => owner.load(source) });
+    return owner.addGallery({ source, filename: name, element, resolve: () => url?.startsWith('data:') ? Promise.resolve(url) : owner.resolve(source, false, true), load: (signal) => owner.load(source, signal) });
   }, [owner, drawn, source, name, ref, gallery, url]);
 
   const image = url || documentMode ? (
@@ -261,10 +261,12 @@ function OwnedImage({
           className={cn('block h-auto max-w-full overflow-hidden rounded-lg bg-muted/10 p-0 cursor-zoom-in', !drawn && 'hidden')}
           aria-label={name}
           data-oc-media-gallery="true"
-          onClick={() => {
+          onClick={(event) => {
             const element = ref.current;
-            if (element && context?.onShowPopup) {
-              void owner?.openGallery(element, context.onShowPopup).catch(() => {});
+            const showPopup = context?.onShowPopup;
+            if (element && showPopup) {
+              const trigger = event.currentTarget;
+              void owner?.openGallery(element, (popup) => showPopup(popup, trigger)).catch(() => {});
             }
           }}
         >

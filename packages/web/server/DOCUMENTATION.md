@@ -2,7 +2,7 @@
 
 ## Ownership
 
-`index.js` enables source maps before dynamically loading `runtime.ts` (through its `.js` specifier). Node collects maps only for modules loaded after `setSourceMapsSupport` is called, which is why the runtime is a dynamic import; Bun handles maps itself and does not expose that API, hence the optional call. In a source checkout, the Node entry also registers source resolution before that import.
+`index.js` enables source maps before dynamically loading `runtime.ts` (through its `.js` specifier). Node collects maps only for modules loaded after `setSourceMapsSupport` is called, which is why the runtime is a dynamic import; Bun handles maps itself and does not expose that API, hence the optional call. In a source checkout, the Node entry also registers source resolution before that import. Inside the desktop app's `app.asar` it leaves source maps off: Node never finds a map there (`findSourceMap` answers nothing for the server's modules and stack traces show the emitted `.js` frames), while turning support on still makes it keep an entry with every line's length for each of the 836 modules, about 2 MB of the Electron main process's heap. A development Electron runs the server from the checkout, outside an asar, and keeps its maps.
 `runtime.ts` composes the HTTP server and feature runtimes for web, desktop and
 mobile clients. Each feature owns its contract in `lib/<feature>/DOCUMENTATION.md`.
 This document covers composition, process-wide helpers, enterprise policy and
@@ -31,6 +31,13 @@ it imports.
 - Runtime dependencies declared later in startup are resolved when called.
   Capturing them during composition reads an uninitialized binding or retains
   a null runtime after startup or a live feature switch.
+- Background runtimes (`autoReviewRuntime`, `messageQueueRuntime`,
+  `dispatchResultsRuntime`, `prWatchRuntime`, `extensionWaitsRuntime`,
+  `laterPagesRuntime`, and `workflowRuntime`) start inside `main()` after
+  `beginGuestServiceHost`, `prWatchRuntime.attach`, and
+  `configureGuestOpenCodeProvider` complete, and before the global event hub
+  connects. Each gates OpenCode-dependent work on hub readiness (`isConnected`)
+  and resets transient retry backoff on hub `connect`.
 - OpenCode process state survives HMR and stays synchronized with the
   module-local bindings, so a reload cannot orphan a managed child.
 - OpenChamber events use one control-stream broadcaster and the WebSocket
@@ -40,7 +47,8 @@ it imports.
   recover after missing a patch.
 - Metadata writes arm the goal loop directly, independently of event-stream
   connectivity. A restored connection also settles goals whose idle event was
-  missed. Hidden session ids are learned before their events reach clients.
+  missed. A disconnect cancels the session-list recovery for that connection.
+  Hidden session ids are learned before their events reach clients.
 - The event hub translates the upstream wire vocabulary once. Browser bridges
   forward raw wire payloads and derive synthetic client frames from the
   translated event, using the event's turn start if it precedes local state.
@@ -84,7 +92,8 @@ it imports.
   not take a space's socket. Feature-off state creates no place or manager and
   runs no Docker commands. Archived space chats remain read-only with either
   switch value.
-- Only a managed OpenCode exposes a process id and port to the desktop killer.
+- While isolated spaces are enabled, duplicate-directory-header validation runs after the CORS headers, so an allowed cross-origin client can read the refusal, and before body parsers and base API handlers. It rejects malformed input only; authenticated forwarding stays at the normal dispatcher boundary. The header contract belongs to [spaces](lib/spaces/DOCUMENTATION.md).
+- Only a managed OpenCode exposes a process id to the desktop killer.
   An external endpoint supplies no kill target even if a caller misreads the
   managed flag.
 - Every OpenChamber-owned user folder follows the selected data root. Legacy
@@ -107,6 +116,20 @@ it imports.
 - Session lineage is learned from translated creation events, metadata changes
   and records already read. User takeover can change a child's parent status;
   bounded eviction returns it to unknown, so stale ancestry is not permanent.
+- `getUpdateIdleStatus` answers whether a desktop update may restart this
+  process. It reads in-memory session state (busy, retry, and pending blocking
+  requests), live terminals, scheduled tasks that are running or already
+  queued, and live workflow, goal, session-assist, message-queue, wait,
+  pull-request watch, and review work. It loads the work catalogs before
+  sampling live state. A failed or unfinished read, including a disconnected
+  session stream or a connection not yet reconciled against `/api/session/active`,
+  is `unknown` rather than idle. A failed reconciliation remains unknown until
+  a successful read for the current connection. It does not scan session
+  history or start an OpenCode location. A future scheduled task that is not
+  yet due does not count. A running interactive terminal counts, because
+  nothing shows that it is at a prompt. An open tunnel changes the reason
+  only when a read did not finish: clients on that tunnel use this server,
+  and a finished read already includes them.
 
 ## Enterprise policy invariants
 
@@ -125,7 +148,8 @@ it imports.
   Configured MCP sign-in, cancelling a connection and selecting or removing an
   existing credential remain allowed. Ambiguous upstream path parsing fails
   closed, and no UI client can read the upstream credential collection.
-- Jev requires an administrator-pinned endpoint. Private relay hosting and
+- Jev requires an administrator-pinned endpoint, including for the opt-in
+  turn-end notifications. Private relay hosting and
   outgoing or received shared pages require the pinned self-hosted relay;
   uploads and link opening cannot choose another relay. External tunnels are
   refused, speech stays on this machine, push omits conversation content and
@@ -379,6 +403,12 @@ gatekeeper's `.cjs` program are outside the rule.
 
 ## Decisions
 
+### Why the desktop watches runnable work separately from update readiness
+
+An update must protect open terminals and unanswered questions. The power setting lets an idle laptop sleep while a question waits. `/api/desktop/work` sends the local desktop a byte when the answer changes. 1 means local work can advance, 0 means idle and 2 means unknown. Byte 3 is a heartbeat sent every 5 seconds without reading OpenCode. A known running job suffices to report work even when session status is unknown. Confirmed idle requires both sources. The desktop client token gates the packaged route. The development server uses its normal authorization on direct loopback. A standalone web server has no route.
+
+The work feed follows the live local workflow engine through admission, handoffs and cleanup, even when there is no active session. Subagents count through their own sessions because a job can remain open while its child waits for input. On attachment and reconnect, the work feed reads the active sessions, then reconciles their pending requests before using their activity. Job changes trigger a fresh read; only a running job or a failed job read schedules a fallback. Overlapping job events share an in-flight read and invalidate its result with one follow-up. The last subscriber leaving cancels retries and invalidates outstanding reads.
+
 ### Why the entry loads the runtime dynamically
 
 Node collects maps while loading modules. Enabling maps inside the full static
@@ -405,15 +435,26 @@ UI client bearer tokens authenticate this server. Forwarding them to managed
 OpenCode replaces its own authentication and turns valid upstream calls into 401s.
 Browser fetch-metadata headers also stop at this hop. OpenCode 2.2.6 rejects
 cross-site fetch metadata, while packaged clients terminate that request at
-OpenChamber.
+OpenChamber. The browser session cookie is this server's own credential as well,
+so it stops at the same hop on every path that forwards request headers, a remote
+`OPENCODE_HOST` included. One list of credential headers feeds both the copy
+filter and the headers the catch-all proxy strips before it applies the managed
+credential, so a new credential header is dropped in the one place that decides.
+The catch-all proxy applies that policy to the incoming request in a middleware
+just before `http-proxy-middleware`, not in its `proxyReq` hook: `http-proxy`
+skips that hook for a request carrying `Expect`, which would forward the
+client's headers unchanged.
 
 ### Why HTTP defaults account for proxies and not only direct browser traffic
 
 Idle sockets outlive reverse-proxy pools to prevent reuse-time 502s, and
-headersTimeout stays above keepAliveTimeout. CORS lists every custom client
-header and caches preflights because packaged origins otherwise repeat them
-for each request; the app shell remains excluded from search indexing even
-before authentication.
+headersTimeout stays above keepAliveTimeout. CORS answers a preflight from
+the desktop origin with the header names it requested, because the desktop
+sends a remote host's saved custom headers; the Capacitor origins,
+`http://localhost` and development origins get a fixed list of the client's
+own headers. Preflights are cached because packaged origins otherwise repeat
+them for each request; the app shell remains excluded from search indexing
+even before authentication.
 
 ### Why user folders copy and not move during data-root migration
 
@@ -454,6 +495,14 @@ literals because `cmd.exe` parses the joined command string. Bun and every POSIX
 probe keep argument-array spawning without a shell. The install command itself
 is a shell string on every platform and still names the manager by its bare
 name.
+
+### Why an unfinished idle read stays unknown
+
+The message queue, extension waits, and pull-request watches keep an empty catalog until `load()` finishes. Reading that catalog early would look idle while work is still on disk. A thrown read is the same answer: unknown, so the desktop update keeps waiting. The wire status is only idle, busy, or unknown; identifying a particular blocking activity is unnecessary for the waiting UI, and connected tunnel clients are already represented by the activity snapshots.
+
+### Why a running interactive terminal blocks a desktop update
+
+A restart would close the shell. Nothing on the terminal says it is sitting at a prompt, so a running interactive terminal stays busy and the dialog says why. A scheduled task that is only due later does not.
 
 ### Why update channels belong to the installed runtime and not every client
 

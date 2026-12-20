@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { createServer } from 'vite';
 import { CdpClient, createPageTarget, launchChrome, reservePort, resolveChrome, wait } from './cdp.mjs';
+import { createFixtureDir, serveFixture } from './fixture-page.mjs';
 
-const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 let chrome;
 try {
   chrome = resolveChrome(process.env.OPENCHAMBER_TEST_CHROME);
@@ -19,12 +17,12 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
   skip: !chrome && 'Set OPENCHAMBER_TEST_CHROME to run this browser regression',
   timeout: 120_000,
 }, async () => {
-  mkdirSync(path.join(repo, 'tmp'), { recursive: true });
-  const fixture = mkdtempSync(path.join(repo, 'tmp/markdown-table-'));
+  const fixture = createFixtureDir('markdown-table');
   writeFileSync(path.join(fixture, 'index.html'), '<!doctype html><html><body><div id="app"></div><script type="module" src="/fixture.tsx"></script></body></html>');
   writeFileSync(path.join(fixture, 'fixture.tsx'), String.raw`
     import React from 'react';
     import { createRoot } from 'react-dom/client';
+    import { flushSync } from 'react-dom';
     import { MarkdownTable } from '@/components/chat/markdown/MarkdownTable';
     import { MarkdownPresentationContext } from '@/components/chat/markdown/MarkdownPresentationContext';
     import { ChatTranscriptContext } from '@/components/chat/column/ChatTranscriptContext';
@@ -32,8 +30,8 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
     import { dict } from '@/lib/i18n/messages/en';
     import '@/index.css';
 
-    const headings = Array.from({ length: 20 }, (_, i) => 'Descriptive column ' + (i + 1));
-    const values = Array.from({ length: 20 }, (_, i) => 'Entry ' + (i + 1) + ' in the table');
+    const headings = Array.from({ length: 12 }, (_, i) => 'Descriptive column ' + (i + 1));
+    const values = Array.from({ length: 12 }, (_, i) => 'Entry ' + (i + 1) + ' in the table');
     const makeNode = () => ({ type: 'element', tagName: 'table', properties: {}, children: [] });
     const nodes = [makeNode(), makeNode(), makeNode(), makeNode(), makeNode()];
     const i18n = { locale: 'en', direction: 'ltr', locales: ['en'], setLocale() {}, label: x => x, t: key => dict[key] ?? key };
@@ -47,8 +45,8 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
       </MarkdownTable>;
     }
 
-    function renderFixture(dir = 'ltr', width = 1700, tableDir = undefined) {
-      root.render(
+    function renderFixture(dir = 'ltr', width = 1150, tableDir = undefined) {
+      flushSync(() => root.render(
         <I18nContext.Provider value={i18n}>
           <MarkdownPresentationContext.Provider value={presentation}>
             <div id="viewport" dir={dir} data-scrollbar="chat" style={{ width, height: 620, padding: 16, overflow: 'auto', border: '1px solid gray', boxSizing: 'border-box' }}>
@@ -71,24 +69,15 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
             </div>
           </MarkdownPresentationContext.Provider>
         </I18nContext.Provider>
-      );
+      ));
     }
     Object.assign(window, { renderFixture });
   `);
 
-  const server = await createServer({
-    configFile: false,
-    root: fixture,
-    cacheDir: path.join(fixture, 'vite-cache'),
-    logLevel: 'error',
-    css: { postcss: repo },
-    resolve: { alias: { '@': path.join(repo, 'packages/ui/src'), '@openchamber/sdk': path.join(repo, 'packages/sdk/src/index.ts') } },
-    server: { host: '127.0.0.1', port: 0, fs: { allow: [repo, fixture] } },
-  });
+  const server = await serveFixture({ root: fixture });
   let browser;
   let client;
   try {
-    await server.listen();
     const port = await reservePort();
     browser = launchChrome({ chrome, port, profileDir: path.join(fixture, 'profile'), headless: true, extraArgs: ['--disable-dev-shm-usage'] });
     const target = await createPageTarget(port);
@@ -96,8 +85,8 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
     await client.connect();
     await client.send('Page.enable');
     await client.send('Page.bringToFront');
-    await client.send('Emulation.setDeviceMetricsOverride', { width: 1920, height: 900, deviceScaleFactor: 1, mobile: false });
-    await client.send('Page.navigate', { url: server.resolvedUrls.local[0] });
+    await client.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await client.send('Page.navigate', { url: server.url });
 
     const evaluate = async (expression) => {
       const response = await client.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, { timeoutMs: 30_000 });
@@ -108,6 +97,15 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
       let frames = 0;
       const tick = () => ++frames >= 5 ? resolve(true) : requestAnimationFrame(tick);
       requestAnimationFrame(tick);
+    })`);
+    const waitReady = () => evaluate(`new Promise((resolve, reject) => {
+      const deadline = performance.now() + 20000;
+      const poll = () => {
+        if (window.renderFixture) resolve(true);
+        else if (performance.now() > deadline) reject(new Error('Fixture not ready'));
+        else requestAnimationFrame(poll);
+      };
+      poll();
     })`);
     const metrics = () => evaluate(`(() => {
       const table = document.querySelector('#main [data-streamdown="table-wrapper"]');
@@ -139,25 +137,22 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
         listTable: bounds(document.querySelector('#list-item [data-streamdown="table-wrapper"]')),
         disclosure: bounds(document.querySelector('#disclosure')),
         disclosureTable: bounds(document.querySelector('#disclosure [data-streamdown="table-wrapper"]')),
-        fadeEnd: overlay ? getComputedStyle(overlay, '::after').content : null,
+        fadeEnd: getComputedStyle(overlay, '::after').content,
+        fadeInset: {
+          start: getComputedStyle(overlay, '::before').insetInlineStart,
+          end: getComputedStyle(overlay, '::after').insetInlineEnd,
+        },
       };
     })()`);
 
-    const deadline = Date.now() + 45_000;
-    let mounted = false;
-    while (Date.now() < deadline && !mounted) {
-      try {
-        if (await evaluate('typeof window.renderFixture === "function"')) {
-          await evaluate('window.renderFixture()');
-          await settle();
-          mounted = await evaluate('Boolean(document.querySelector("#main [data-table-width-toggle]"))');
-        }
-      } catch (error) {
-        if (!/navigated|destroyed/i.test(String(error?.message))) throw error;
-      }
-      if (!mounted) await wait(200);
+    // A first Vite dependency scan can reload the page. Retry the fixture after it settles.
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await waitReady();
+      await evaluate('window.renderFixture()');
+      await wait(1200);
+      if (await evaluate('Boolean(document.querySelector("#main [data-table-width-toggle]"))')) break;
+      assert.notEqual(attempt, 3, 'wide table never mounted with its expansion control');
     }
-    assert.ok(mounted, 'wide table never mounted with its expansion control: ' + JSON.stringify(await metrics()));
     await settle();
 
     const collapsed = await metrics();
@@ -171,6 +166,8 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
     assert.equal(collapsed.start, null);
     assert.equal(collapsed.end, 'true', 'a clipped table shows an end fade');
     assert.equal(collapsed.fadeEnd, '""', 'the end fade is painted');
+    assert.equal(collapsed.fadeInset.end, '0px',
+      'the fade starts at the frame edge, so the first content pixel is never uncovered');
     assert.ok(collapsed.overlay.width < collapsed.viewport.width - 100, JSON.stringify(collapsed));
     assert.ok(collapsed.scrollWidth > collapsed.clientWidth + 150);
 
@@ -194,6 +191,7 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
     const scrolled = await metrics();
     assert.equal(scrolled.start, 'true', 'scrolling reveals the start fade');
     assert.equal(scrolled.end, null, 'the end fade vanishes when the last column is visible');
+    assert.equal(scrolled.fadeInset.start, '0px', 'the revealed start fade starts at the frame edge');
 
     await evaluate('document.querySelector("#main [data-table-width-toggle]").click()');
     await settle();
@@ -220,7 +218,7 @@ test('chat Markdown tables expand into spare transcript width and show hidden-ed
       scroller.scrollLeft = ${to === 'end' ? '-scroller.scrollWidth' : '0'};
     })()`);
     for (const chatDir of ['ltr', 'rtl']) {
-      await evaluate(`window.renderFixture(${JSON.stringify(chatDir)}, 1700, 'rtl')`);
+      await evaluate(`window.renderFixture(${JSON.stringify(chatDir)}, 1150, 'rtl')`);
       await settle();
       const rtlTable = await metrics();
       assert.equal(rtlTable.toggle, true, JSON.stringify(rtlTable));

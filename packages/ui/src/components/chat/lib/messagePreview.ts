@@ -72,6 +72,8 @@ const contextSummary = (payload: ContextPartPayload, t: Translate, descriptorOf:
             return payload.excerpt;
         case 'shared-page':
             return payload.title || payload.host;
+        case 'lead-return':
+            return '';
     }
 };
 
@@ -99,6 +101,7 @@ const contextBody = (payload: ContextPartPayload): string => {
         case 'session':
         case 'session-message':
         case 'shared-page':
+        case 'lead-return':
             return '';
     }
 };
@@ -131,7 +134,7 @@ export function getPromptPreviewText(parts: Part[], t?: Translate, descriptorOf:
         }
     }
 
-    return getFullText(parts);
+    return getFullText(parts.filter((part) => readContextPart(part)?.kind !== 'lead-return'));
 }
 
 export function getMessagePreview(

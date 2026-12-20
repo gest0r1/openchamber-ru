@@ -13,9 +13,10 @@ import {
 } from '@/lib/messages/inlineMessageLinks';
 import { findSessionLinks, sessionLinkKey } from '@/lib/sessionLinks';
 import { findAttachmentCitationRanges } from '../../attachmentCitations';
+import { resolveKnownName } from '../../composer/language/prefixTokens';
 import type { SessionMentionChips } from './sessionMentionChips';
 
-export const SKILL_TOKEN_PATTERN = /(^|\s)[$/¥￥＄]([a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)/g;
+export const SKILL_TOKEN_PATTERN = /(^|\s)[$/¥￥＄]([A-Za-z0-9][A-Za-z0-9_-]*:[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*|[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)/g;
 
 const FENCED_CODE_SEGMENT_PATTERN = /(```[\s\S]*?```|~~~[\s\S]*?~~~)/g;
 
@@ -78,24 +79,28 @@ const applyHardLineBreaks = (markdown: string): string => {
 const LONE_LIST_MARKER_PATTERN = /^\s*([+*-])\s*$/;
 
 const literalSourceParser = unified().use(remarkParse).use(remarkLiteralText).use([defaultRemarkPlugins.gfm, markdownMath.remarkPlugin]);
+const CODE_SOURCE_NODES: ReadonlySet<string> = new Set(['code', 'inlineCode']);
 const LITERAL_SOURCE_NODES: ReadonlySet<string> = new Set(['code', 'inlineCode', 'math', 'inlineMath', 'image', 'definition']);
 
-const literalSourceRanges = (markdown: string): Array<[number, number]> => {
+const literalSourceRanges = (markdown: string, kind: 'literal' | 'code' = 'literal'): Array<[number, number]> => {
     const ranges: Array<[number, number]> = [];
+    const nodes = kind === 'code' ? CODE_SOURCE_NODES : LITERAL_SOURCE_NODES;
     const walk = (node: Root | RootContent): void => {
         const start = node.position?.start.offset;
         const end = node.position?.end.offset;
         if (start === undefined || end === undefined) return;
-        if (LITERAL_SOURCE_NODES.has(node.type) || (node.type === 'link' && markdown[start] !== '[')) {
+        if (nodes.has(node.type) || (kind === 'literal' && node.type === 'link' && markdown[start] !== '[')) {
             ranges.push([start, end]);
             return;
         }
         if ('children' in node) node.children.forEach(walk);
-        if (node.type === 'link') ranges.push([node.children.at(-1)?.position?.end.offset ?? start + 1, end]);
+        if (kind === 'literal' && node.type === 'link') ranges.push([node.children.at(-1)?.position?.end.offset ?? start + 1, end]);
     };
     walk(literalSourceParser.parse(markdown));
     return ranges;
 };
+
+export const userMarkdownCodeRanges = (text: string): Array<[number, number]> => literalSourceRanges(text, 'code');
 
 const doubleBackslashRuns = (text: string): string => text.replace(/\\+(?=[.?])/g, (run) => run + run);
 
@@ -138,9 +143,12 @@ export const prepareUserMarkdownContent = ({
         content = content.replace(agentMention.token, mentionMarkdown);
     }
 
-    content = content.replace(SKILL_TOKEN_PATTERN, (match, prefix: string, skillName: string, offset: number, whole: string) => {
-        if (!skillNames.has(skillName)) return match;
-        return `${prefix}[/${skillName}](${buildSkillHref(skillName)})${joinTrailing(whole, offset + match.length)}`;
+    content = content.replace(SKILL_TOKEN_PATTERN, (match, prefix: string, scanned: string, offset: number, whole: string) => {
+        const skillName = resolveKnownName(scanned, (name) => skillNames.has(name));
+        if (!skillName) return match;
+        const rest = scanned.slice(skillName.length);
+        const trailing = rest ? joinTrailing(rest, 0) + rest : joinTrailing(whole, offset + match.length);
+        return `${prefix}[/${skillName}](${buildSkillHref(skillName)})${trailing}`;
     });
 
     return applyHardLineBreaks(content);

@@ -18,8 +18,10 @@ const INTL_LOCALE_BY_LOCALE: Record<Locale, string> = {
   ar: 'ar-u-nu-latn',
   he: 'he-IL',
   ru: 'ru-RU',
+  it: 'it-IT',
+  gl: 'gl-ES',
 };
 
-const getIntlLocale = (locale: Locale): string => INTL_LOCALE_BY_LOCALE[locale] ?? 'en-US';
+export const getIntlLocale = (locale: Locale): string => INTL_LOCALE_BY_LOCALE[locale] ?? 'en-US';
 
 export const getCurrentIntlLocale = (): string => getIntlLocale(useI18nStore.getState().locale);

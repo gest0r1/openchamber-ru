@@ -1,8 +1,9 @@
 import { shownMobileWorkspaceTabs, storedMobileWorkspaceTabOrder } from '@/lib/mobileWorkspaceTabs';
-import { carrySurfaceToZone, getZoneView, withZoneView, zoneOfMode, CONTEXT_ZONES } from '@/lib/workspace/zones';
+import { carrySurfaceToZone, getZoneView, railDockOf, resolveZoneActiveTabId, withRailDock, withZoneView, zoneOfMode, CONTEXT_ZONES } from '@/lib/workspace/zones';
+import { carryShownSurfaces } from '@/lib/contextWindow/layoutState';
 import type { ContextZonePlacement } from '@/lib/workspace/zones';
 import { sanitizeWorkStatusSectionOrder } from '@/components/chat/work-status/sections';
-import { clampContextEditorTreeWidth } from './preferences';
+import { clampContextEditorTreeWidth, clampGitSidebarWidth, clampWorkflowsSidebarWidth } from './preferences';
 import type { ContextPanelDirectoryState, UIStoreSlice } from './types';
 import { normalizeDirectoryPath, clampContextZoneSize } from './contextTabs';
 import {
@@ -23,12 +24,16 @@ export const createWorkspaceActions: UIStoreSlice<
   | 'toggleContextEditorTree'
   | 'toggleContextEditor'
   | 'setContextEditorTreeWidth'
+  | 'setGitSidebarWidth'
+  | 'setWorkflowsSidebarWidth'
   | 'closeContextPanel'
+  | 'toggleContextPanel'
   | 'closeContextZone'
   | 'toggleContextPanelExpanded'
   | 'setContextZoneSize'
   | 'setContextZoneExpandedChatSize'
   | 'moveContextSurfaceToZone'
+  | 'setContextRailDock'
   | 'setWorkStatusSectionExpanded'
   | 'setMessageQueueExpanded'
   | 'setWorkStatusScrollTop'
@@ -88,8 +93,35 @@ export const createWorkspaceActions: UIStoreSlice<
     set({ contextEditorTreeWidth: clampContextEditorTreeWidth(width) });
   },
 
+  setGitSidebarWidth: (width) => {
+    if (!Number.isFinite(width)) {
+      return;
+    }
+    set({ gitSidebarWidth: clampGitSidebarWidth(width) });
+  },
+
+  setWorkflowsSidebarWidth: (width) => {
+    if (!Number.isFinite(width)) {
+      return;
+    }
+    set({ workflowsSidebarWidth: clampWorkflowsSidebarWidth(width) });
+  },
+
   closeContextPanel: (directory) => {
     get().closeContextZone(directory, 'right');
+  },
+
+  toggleContextPanel: (directory) => {
+    const state = get();
+    const panel = state.contextPanelByDirectory[directory];
+    const zone = railDockOf(state.contextSurfaceZones);
+    const view = panel ? getZoneView(panel, zone) : null;
+    const tabId = panel && view
+      ? resolveZoneActiveTabId(panel.tabs, state.contextSurfaceZones, zone, view.activeTabId)
+      : null;
+    if (view?.isOpen) state.closeContextZone(directory, zone);
+    else if (tabId) state.setActiveContextPanelTab(directory, tabId);
+    else state.openContextSurface(directory, 'git');
   },
 
   closeContextZone: (directory, zone, options) => {
@@ -191,6 +223,9 @@ export const createWorkspaceActions: UIStoreSlice<
   },
 
   moveContextSurfaceToZone: (mode, zone) => {
+    if (zoneOfMode(get().contextSurfaceZones, mode) === zone) {
+      return;
+    }
     set((state) => {
       const from = zoneOfMode(state.contextSurfaceZones, mode);
       if (from === zone) {
@@ -198,7 +233,7 @@ export const createWorkspaceActions: UIStoreSlice<
       }
 
       const placement: ContextZonePlacement = { ...state.contextSurfaceZones };
-      if (zone === 'right') {
+      if (zone === railDockOf(placement)) {
         delete placement[mode];
       } else {
         placement[mode] = zone;
@@ -229,6 +264,23 @@ export const createWorkspaceActions: UIStoreSlice<
       }
 
       return { contextSurfaceZones: placement, contextPanelByDirectory: byDirectory, contextZoneReturnStack };
+    });
+  },
+
+  setContextRailDock: (dock) => {
+    if (railDockOf(get().contextSurfaceZones) === dock) {
+      return;
+    }
+    set((state) => {
+      if (railDockOf(state.contextSurfaceZones) === dock) {
+        return state;
+      }
+      const placement = withRailDock(state.contextSurfaceZones, dock);
+      return {
+        contextSurfaceZones: placement,
+        contextPanelByDirectory: carryShownSurfaces(state.contextPanelByDirectory, state.contextSurfaceZones, placement),
+        contextZoneReturnStack: {},
+      };
     });
   },
 

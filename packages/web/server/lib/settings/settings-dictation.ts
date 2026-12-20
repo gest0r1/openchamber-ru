@@ -5,6 +5,7 @@ import type { SanitizedSettings, SettingsDocument } from './settings-helpers.js'
 const STT_SERVER_URL_MAX_LENGTH = 2048;
 const STT_ENDPOINT_PATH_MAX_LENGTH = 1024;
 const STT_MODEL_MAX_LENGTH = 256;
+const STT_KEY_PROVIDER_MAX_LENGTH = 256;
 const STT_LANGUAGE_MAX_LENGTH = 64;
 const STT_PROMPT_MAX_LENGTH = 4096;
 
@@ -16,7 +17,7 @@ export const sanitizeDictationSettings = (candidate: SettingsDocument, result: S
   if (dictationAutoSend.success) result.dictationAutoSend = dictationAutoSend.data;
   if (isString(candidate.sttProvider)) {
     const provider = candidate.sttProvider.trim();
-    if (provider === 'local' || provider === 'openai-compatible') {
+    if (provider === 'local' || provider === 'openai-compatible' || provider === 'opencode') {
       result.sttProvider = provider;
     } else if (provider === 'server') {
       result.sttProvider = 'openai-compatible';
@@ -36,9 +37,17 @@ export const sanitizeDictationSettings = (candidate: SettingsDocument, result: S
       result.sttModel = trimmed;
     }
   }
+  const sttOpencodeModel = z.string().trim().max(STT_MODEL_MAX_LENGTH).safeParse(candidate.sttOpencodeModel);
+  if (sttOpencodeModel.success) result.sttOpencodeModel = sttOpencodeModel.data;
   const sttEndpointPath = z.string().trim().safeParse(candidate.sttEndpointPath);
   if (sttEndpointPath.success && sttEndpointPath.data.length <= STT_ENDPOINT_PATH_MAX_LENGTH) {
     result.sttEndpointPath = sttEndpointPath.data;
+  }
+  if (isString(candidate.sttKeyProvider)) {
+    const trimmed = candidate.sttKeyProvider.trim();
+    if (trimmed.length <= STT_KEY_PROVIDER_MAX_LENGTH) {
+      result.sttKeyProvider = trimmed;
+    }
   }
   if (isString(candidate.sttLocalModel)) {
     const trimmed = candidate.sttLocalModel.trim();

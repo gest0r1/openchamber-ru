@@ -47,7 +47,7 @@ export const createDefaultSelection: ConfigSlice<
             }),
             inheritedDefaults: inheritedDefaultsFor(current.agents, current.currentAgentName, current.opencodeDefaultModel),
             allowFallback: true,
-            fallbackPrefs: readFallbackModelPrefs(get().settingsDefaultsLoaded),
+            fallbackPrefs: readFallbackModelPrefs(get().settingsDefaultsLoaded, fromDirectoryKey(current.activeDirectoryKey)),
         });
         if (!resolved) return;
         set((state) => {
@@ -107,6 +107,7 @@ export const createDefaultSelection: ConfigSlice<
             modelId: resolvedModelId,
             variant: resolvedVariant,
         } = resolveDefaultAgentModelSelection({
+            directory: fromDirectoryKey(get().activeDirectoryKey),
             agents,
             providers,
             catalogLoaded: hasLiveCatalog(get(), get().activeDirectoryKey),
@@ -117,7 +118,7 @@ export const createDefaultSelection: ConfigSlice<
             opencodeDefaultAgent,
             opencodeDefaultModel,
             allowFallback: get().settingsDefaultsLoaded,
-            fallbackPrefs: readFallbackModelPrefs(get().settingsDefaultsLoaded),
+            fallbackPrefs: readFallbackModelPrefs(get().settingsDefaultsLoaded, fromDirectoryKey(get().activeDirectoryKey)),
         });
 
         set((state) => {
@@ -180,6 +181,7 @@ export const createDefaultSelection: ConfigSlice<
         const snapshot = state.directoryScoped[directoryKey];
         const isActive = state.activeDirectoryKey === directoryKey;
         const resolved = resolveDefaultAgentModelSelection({
+            directory: configDirectory,
             agents: isActive ? state.agents : (snapshot?.agents ?? []),
             providers: isActive ? state.providers : (snapshot?.providers ?? []),
             catalogLoaded: hasLiveCatalog(state, directoryKey),
@@ -190,7 +192,7 @@ export const createDefaultSelection: ConfigSlice<
             opencodeDefaultAgent: config ? normalizeOptionalString(config.default_agent) : snapshot?.opencodeDefaultAgent,
             opencodeDefaultModel: config ? configModelIdentifier(config.model) : snapshot?.opencodeDefaultModel,
             allowFallback: state.settingsDefaultsLoaded,
-            fallbackPrefs: readFallbackModelPrefs(get().settingsDefaultsLoaded),
+            fallbackPrefs: readFallbackModelPrefs(get().settingsDefaultsLoaded, configDirectory),
         });
         if (!resolved.providerId || !resolved.modelId) return null;
         return {
@@ -258,6 +260,7 @@ export const createDefaultSelection: ConfigSlice<
             }
 
             const resolved = resolveDefaultAgentModelSelection({
+                directory: configDirectory,
                 agents,
                 providers,
                 catalogLoaded: hasLiveCatalog(state, directoryKey),
@@ -270,7 +273,7 @@ export const createDefaultSelection: ConfigSlice<
                 opencodeDefaultAgent,
                 opencodeDefaultModel,
                 allowFallback: state.settingsDefaultsLoaded,
-                fallbackPrefs: readFallbackModelPrefs(get().settingsDefaultsLoaded),
+                fallbackPrefs: readFallbackModelPrefs(get().settingsDefaultsLoaded, configDirectory),
             });
 
             if (!resolved.agentName) {

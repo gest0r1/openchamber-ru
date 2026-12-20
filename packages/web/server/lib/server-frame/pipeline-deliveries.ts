@@ -1,15 +1,18 @@
 import { createDispatchResultsRuntime } from '../dispatch-results/runtime.js';
 import { startOwnerApprovalContinuations } from '../owner-approval/resume.js';
 
-export function startPipelineDeliveries(options: Parameters<typeof createDispatchResultsRuntime>[0]) {
+export function createPipelineDeliveries(options: Parameters<typeof createDispatchResultsRuntime>[0]) {
   const results = createDispatchResultsRuntime(options);
-  const unsubscribe = results.start();
-  const approvals = startOwnerApprovalContinuations(options);
+  let approvals: ReturnType<typeof startOwnerApprovalContinuations> | undefined;
   return {
     ...results,
+    start: () => {
+      results.start();
+      approvals ??= startOwnerApprovalContinuations(options);
+    },
     stop: () => {
-      approvals.stop();
-      unsubscribe();
+      approvals?.stop();
+      approvals = undefined;
       results.stop();
     },
   };

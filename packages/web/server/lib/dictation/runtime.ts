@@ -8,9 +8,10 @@ import type { RequestOriginChecker } from '../security/request-security.js';
 import type { createUiAuth } from '../ui-auth/ui-auth.js';
 
 import { DictationStreamManager } from './stream-manager.js';
-import { createDictationService } from './service.js';
+import { createDictationService, languageVoicesSchema } from './service.js';
 import { createTranscriptCorrector } from './transcript-correction.js';
-import { isOpaqueOriginRequest, isPasswordlessSocketOriginAllowed } from '../security/request-security.js';
+import { isOpaqueOriginRequest, isPasswordlessSocketOriginAllowed, needsSocketAuth } from '../security/request-security.js';
+import { trackRequestClientConnection } from '../client-auth/client-connections.js';
 
 const DICTATION_WS_PATH = '/api/dictation/ws';
 
@@ -30,7 +31,7 @@ export interface DictationRuntimeDependencies {
   service?: ReturnType<typeof createDictationService>;
 }
 
-type DictationWireMessage = { type: 'ready' | 'pong' } | {
+type DictationWireMessage = { type: 'ready'; opencodeVoice: true } | { type: 'pong' } | {
   type: string;
   dictationId: string;
   text?: string;
@@ -63,8 +64,10 @@ function hasSpeechFields(value: unknown): value is {
   model?: unknown;
   speakerId?: unknown;
   speed?: unknown;
+  pitch?: unknown;
   language?: unknown;
   languageSample?: unknown;
+  languageVoices?: unknown;
 } {
   return value !== null && value !== undefined;
 }
@@ -130,8 +133,10 @@ export function createDictationRuntime({
         model: isString(body.model) ? body.model : undefined,
         speakerId: isInteger(body.speakerId) ? body.speakerId : undefined,
         speed: isNumber(body.speed) ? body.speed : undefined,
+        pitch: isNumber(body.pitch) ? body.pitch : undefined,
         language: body.language === 'auto' ? 'auto' : undefined,
         languageSample: isString(body.languageSample) ? body.languageSample.slice(0, 4000) : undefined,
+        languageVoices: body.languageVoices === undefined ? undefined : languageVoicesSchema.safeParse(body.languageVoices).data,
       });
       if (hasSpeechError(result)) {
         const failure: DictationReadinessError = {
@@ -162,9 +167,10 @@ export function createDictationRuntime({
     }
   });
 
-  app.post('/api/dictation/models/:modelId/download', async (req, res) => {
+  app.post('/api/dictation/models/:modelId/download', express.json({ limit: '1kb' }), async (req, res) => {
     try {
-      const result = await service.requestModelDownload(req.params.modelId);
+      const license = isMessageObject(req.body) && isString(req.body.acceptedLicense) ? req.body.acceptedLicense : undefined;
+      const result = await service.requestModelDownload(req.params.modelId, license);
       if (!result.ok) {
         res.status(400).json({ error: result.error });
         return;
@@ -257,6 +263,9 @@ export function createDictationRuntime({
       if (socket) {
         sendToSocket(socket, { type, ...payload });
       }
+      if (type === 'error' && payload.reasonCode === 'stream_released') {
+        socketByDictationId.delete(payload.dictationId);
+      }
       if (type === 'final' && 'text' in payload) {
         rememberFinal(payload.dictationId, payload.text);
         clearDetachTimer(payload.dictationId);
@@ -270,6 +279,12 @@ export function createDictationRuntime({
   const attachDictation = (dictationId: string, socket: WebSocket) => {
     clearDetachTimer(dictationId);
     socketByDictationId.set(dictationId, socket);
+  };
+
+  const answerUnknownTo = (dictationId: string, socket: WebSocket) => {
+    if (!manager.streams.has(dictationId)) {
+      socketByDictationId.set(dictationId, socket);
+    }
   };
 
   const detachSocket = (socket: WebSocket) => {
@@ -290,7 +305,7 @@ export function createDictationRuntime({
   wsServer.on('connection', (socket) => {
     const send = (msg: DictationWireMessage) => sendToSocket(socket, msg);
 
-    send({ type: 'ready' });
+    send({ type: 'ready', opencodeVoice: true });
 
     const heartbeatInterval = setInterval(() => {
       if (socket.readyState !== 1) {
@@ -343,6 +358,7 @@ export function createDictationRuntime({
           ) {
             return;
           }
+          answerUnknownTo(message.dictationId, socket);
           manager.handleChunk({
             dictationId: message.dictationId,
             seq: message.seq,
@@ -354,6 +370,7 @@ export function createDictationRuntime({
           if (!isString(message.dictationId) || !isNumber(message.finalSeq)) {
             return;
           }
+          answerUnknownTo(message.dictationId, socket);
           manager.handleFinish(message.dictationId, message.finalSeq);
           return;
         }
@@ -396,11 +413,11 @@ export function createDictationRuntime({
           rejectWebSocketUpgrade(socket, 403, 'Invalid origin');
           return;
         }
-        if (!uiAuthController?.enabled && !await isPasswordlessSocketOriginAllowed(req, isRequestOriginAllowed)) {
+        if (!needsSocketAuth(uiAuthController?.enabled, req) && !await isPasswordlessSocketOriginAllowed(req, isRequestOriginAllowed)) {
           rejectWebSocketUpgrade(socket, 403, 'Invalid origin');
           return;
         }
-        if (uiAuthController?.enabled) {
+        if (needsSocketAuth(uiAuthController?.enabled, req)) {
           const sessionToken = await uiAuthController?.ensureSessionToken?.(req, null);
           if (!sessionToken) {
             rejectWebSocketUpgrade(socket, 401, 'UI authentication required');
@@ -415,6 +432,7 @@ export function createDictationRuntime({
         }
 
         wsServer.handleUpgrade(req, socket, head, (ws) => {
+          ws.once('close', trackRequestClientConnection(req, () => ws.terminate()));
           wsServer.emit('connection', ws, req);
         });
       } catch {

@@ -2,33 +2,45 @@ import type { useComposerSessionScope } from './useComposerSessionScope';
 import type { useComposerEditorState } from './useComposerEditorState';
 import type { useComposerColumn } from './useComposerColumn';
 import React from 'react';
-import { resolveModelMetadata, useConfigStore } from '@/stores/useConfigStore';
+import { resolveModelMetadata, selectConfigAgentsForDirectory, useConfigStore } from '@/stores/useConfigStore';
 import { filterVisibleAgents } from '@/stores/useAgentsStore';
+import { useContextStore } from '@/stores/contextStore';
 import { useUIStore } from '@/stores/useUIStore';
 import { useSelectionStore } from '@/sync/selection-store';
+import { useSessionSelector } from '@/sync/sync-context';
 import { btwModelAvailability, resolveBtwSelection } from '@/stores/useBtwStore';
 import { usePinnedComposerSelection } from '../../pinnedComposerSelection';
-import { findCatalogModel } from '@/lib/opencode/model';
+import { findCatalogModel, type Session } from '@/lib/opencode/model';
 import { selectAutoReady, useRoutingStore } from '@/stores/useRoutingStore';
+import { providersOfSpaceOffer, spaceOfferAllows, useSpaceModelOffer } from '@/lib/spaces/space-model-offer';
+import { useComposerFollowsSpace } from '@/lib/spaces/useComposerFollowsSpace';
+import { AUTO_PROVIDER_ID } from '@/lib/routing/autoModel';
 import { useKeybinds } from '@/hooks/useKeybind';
 import { getNextFavoriteModel } from '@/lib/modelRefs';
 import { modelVariantNames, nextThinkingVariant } from '@/lib/modelVariants';
 
+const selectRecordedAgent = (session: Session | undefined) => session?.agent?.trim() || undefined;
+
 type Dependencies = {
-    column: Pick<ReturnType<typeof useComposerColumn>, 'columnPinned'>;
+    column: Pick<ReturnType<typeof useComposerColumn>, 'columnPinned' | 'chatColumnSession'>;
     editorState: Pick<ReturnType<typeof useComposerEditorState>, 'composerFormRef'>;
-    sessionScope: Pick<ReturnType<typeof useComposerSessionScope>, 'currentSessionId' | 'currentDirectory' | 'isBtwActive' | 'btwComposerSessionId' | 'sessionAgentPick' | 'btwAgentSelection' | 'btwModelSelection'>;
+    sessionScope: Pick<ReturnType<typeof useComposerSessionScope>, 'currentSessionId' | 'currentSessionDirectoryForSync' | 'currentDirectory' | 'isBtwActive' | 'btwComposerSessionId' | 'btwSessionId' | 'btwDirectory' | 'sessionAgentPick' | 'btwAgentSelection' | 'btwModelSelection' | 'spaceTarget'>;
 };
 
 export function useComposerSelection({
     column, editorState, sessionScope,
 }: Dependencies) {
-    const { columnPinned } = column;
+    const { columnPinned, chatColumnSession } = column;
     const { composerFormRef } = editorState;
     const {
-        currentSessionId, currentDirectory, isBtwActive, btwComposerSessionId, sessionAgentPick,
-        btwAgentSelection, btwModelSelection,
+        currentSessionId, currentSessionDirectoryForSync, currentDirectory, isBtwActive, btwComposerSessionId,
+        btwSessionId, btwDirectory, sessionAgentPick,
+        btwAgentSelection, btwModelSelection, spaceTarget,
     } = sessionScope;
+
+    useComposerFollowsSpace(columnPinned ? null : spaceTarget, currentSessionId ?? null);
+
+    const spaceOffer = useSpaceModelOffer(spaceTarget);
 
     const pinnedComposerSelection = usePinnedComposerSelection({
         enabled: columnPinned,
@@ -53,6 +65,8 @@ export function useComposerSelection({
     const modelsMetadata = useConfigStore((state) => state.modelsMetadata);
 
     const providerCatalog = useConfigStore((state) => state.providers);
+
+    const usableProviders = React.useMemo(() => providersOfSpaceOffer(spaceOffer, providerCatalog), [providerCatalog, spaceOffer]);
 
     const autoReady = useRoutingStore(selectAutoReady);
 
@@ -98,12 +112,33 @@ export function useComposerSelection({
     const effectiveBtwSelection = React.useMemo(() => resolveBtwSelection({
         agents,
         savedAgent: btwAgentSelection,
-        isModelAvailable: btwModelAvailability(providerCatalog, autoReady),
+        isModelAvailable: btwModelAvailability(usableProviders, autoReady && spaceOfferAllows(spaceOffer, AUTO_PROVIDER_ID)),
         savedModel: btwModelSelection,
         savedVariant: btwSavedVariant,
         composerModel: currentProviderId && currentModelId ? { providerId: currentProviderId, modelId: currentModelId } : null,
         composerVariant: btwComposerVariant,
-    }), [agents, autoReady, btwAgentSelection, btwComposerVariant, btwModelSelection, btwSavedVariant, currentModelId, currentProviderId, providerCatalog]);
+    }), [agents, autoReady, btwAgentSelection, btwComposerVariant, btwModelSelection, btwSavedVariant, currentModelId, currentProviderId, spaceOffer, usableProviders]);
+
+    const promptSessionId = isBtwActive ? btwSessionId : currentSessionId;
+    const promptDirectory = (isBtwActive ? btwDirectory : null) ?? currentSessionDirectoryForSync ?? currentDirectory;
+    const recordedAgent = useSessionSelector(promptSessionId, promptSessionId ? promptDirectory ?? undefined : undefined, selectRecordedAgent);
+    const pickedAgent = useSelectionStore((state) => promptSessionId ? state.getSessionAgentPick(promptSessionId) : null);
+    const savedAgent = useSelectionStore((state) => promptSessionId ? state.getSessionAgentSelection(promptSessionId) : null);
+    const selectedAgent = isBtwActive ? effectiveBtwSelection.agent : currentAgentName;
+    const promptAgent = selectedAgent?.trim() || (promptSessionId ? savedAgent || configAgentName : undefined);
+    const mainPromptSessionId = columnPinned || isBtwActive ? null : promptSessionId;
+    const followedAgent = useSelectionStore((state) => mainPromptSessionId ? state.sessionFollowedAgents.get(mainPromptSessionId) : undefined);
+    const contextHydrated = useContextStore((state) => state.hasHydrated);
+    const agentsLoaded = useConfigStore((state) => state.agentsLoaded);
+    const reconcilingAgent = Boolean(mainPromptSessionId && recordedAgent && !pickedAgent && (
+        !contextHydrated || followedAgent !== recordedAgent
+        || (savedAgent && savedAgent !== promptAgent && (!agentsLoaded || agents.some((agent) => agent.name === savedAgent)))
+    ));
+    const routedByAuto = (isBtwActive ? effectiveBtwSelection.model?.providerId : currentProviderId) === AUTO_PROVIDER_ID;
+    const agentStatusCatalog = useConfigStore((state) => selectConfigAgentsForDirectory(
+        state,
+        columnPinned ? chatColumnSession?.directory ?? undefined : undefined,
+    ));
 
     React.useEffect(() => {
         const { model, agent, variant } = effectiveBtwSelection;
@@ -126,6 +161,7 @@ export function useComposerSelection({
         const ui = useUIStore.getState();
         return !(ui.isSettingsDialogOpen
             || ui.isCommandPaletteOpen
+            || ui.isFileContentSearchOpen
             || ui.isHelpDialogOpen
             || ui.isSessionSwitcherOpen
             || ui.isAboutDialogOpen);
@@ -137,7 +173,7 @@ export function useComposerSelection({
         const { model, agent } = effectiveBtwSelection;
         const next = getNextFavoriteModel(
             ui.favoriteModels,
-            providerCatalog,
+            usableProviders,
             ui.hiddenModels,
             { providerID: model?.providerId ?? '', modelID: model?.modelId ?? '' },
             delta,
@@ -162,6 +198,7 @@ export function useComposerSelection({
             model.modelId,
             nextThinkingVariant(variants, variant),
         );
+        useSelectionStore.getState().pickSessionModel(btwComposerSessionId, model.providerId, model.modelId);
     };
 
     useKeybinds(isBtwActive ? {
@@ -178,5 +215,6 @@ export function useComposerSelection({
         currentProviderId, currentModelId, currentModelMetadata, agents, mailboxTarget, shownSessionId,
         currentAgentName, currentVariant, effectiveBtwSelection, configCatalogLoaded, setAgent,
         btwModelSelectorOpen, setBtwModelSelectorOpen, pinnedComposerSelection,
+        agentStatus: { promptAgent, recordedAgent, pickedAgent, reconcilingAgent, routedByAuto, catalog: agentStatusCatalog },
     };
 }

@@ -10,6 +10,7 @@ import type { State } from '@/sync/types';
 import type { Message } from '@/lib/opencode/model';
 import { RuntimeAPIContext } from '@/contexts/runtimeAPIContext';
 import { resolveLoadedSkillTarget, sameLoadedSkills, selectLoadedSkills, type LoadedSkill } from './loadedSkills';
+import { openSkillSettings } from '@/components/sections/skills/openSkillSettings';
 import { getDistinctLinkedIssues, getLinkedSidebarChanges, getLinkedSidebarIssues, getRepositoryThreadRef, isLinkedChange, type LinkedIssue, type RepositoryThreadRef } from '@/lib/linkedIssues';
 import { useRepositoryUrlMatcher } from '@/lib/source-control/repositoryUrlMatcher';
 import { formatChangeRequestReference } from '@/lib/source-control/providers/terminology';
@@ -18,7 +19,7 @@ import { useFreshestSourceControlVisualSummaryForBranch, type PrVisualSummary } 
 import { useEffectiveGitDirectory, useGitStore } from '@/stores/useGitStore';
 import { useTrackedIssueStates, useTrackedPullVisualSummaries, useTrackedWorkItemStates } from '@/stores/useTrackedItemsStore';
 import { useTrackedItems } from '@/lib/trackedItems/interest';
-import { repositoryThread, workItem } from '@/lib/trackedItems/fromLinks';
+import { linkedWorkItem, repositoryThread } from '@/lib/trackedItems/fromLinks';
 import { trackerPresentation } from '@/lib/trackers/presentation';
 import { useTrackerDescriptors } from '@/lib/trackers/registry';
 import { getPrStatusLabel } from '@/components/session/sidebar/prStatusLabel';
@@ -47,6 +48,8 @@ import { observeProjectContext } from '@/lib/projectContextSync';
 import { runBackgroundNetworkTask } from '@/lib/background-network';
 import { useUIStore } from '@/stores/useUIStore';
 import { useMobileAppActions } from '@/apps/mobileAppContext';
+import { useSessionImages } from '@/hooks/useSessionImages';
+import { WorkStatusImages } from './WorkStatusImages';
 
 const EMPTY_PLANS: ProjectPlanLink[] = [];
 
@@ -74,6 +77,7 @@ const useSessionLinkedPlans = (sessionId: string | null, projectRef: ProjectRef 
 type Props = {
   sessionId: string | null;
   directory: string | null;
+  visible?: boolean;
 };
 
 const LinkedReference: React.FC<{ reference: string; status?: string | null; url: string; directory: string | null }> = ({ reference, status, url, directory }) => {
@@ -81,7 +85,7 @@ const LinkedReference: React.FC<{ reference: string; status?: string | null; url
   return <>{[reference, repository, status].filter(Boolean).join(' · ')}</>;
 };
 
-export const WorkStatusContextSection: React.FC<Props> = ({ sessionId, directory }) => {
+export const WorkStatusContextSection: React.FC<Props> = ({ sessionId, directory, visible = true }) => {
   const { t } = useI18n();
 
   const session = useSession(sessionId ?? '', directory ?? undefined);
@@ -198,14 +202,12 @@ export const WorkStatusContextSection: React.FC<Props> = ({ sessionId, directory
   const leaveWorkStatus = useLeaveWorkStatus();
   const openLoadedSkill = (skill: LoadedSkill) => {
     const target = resolveLoadedSkillTarget(skill, installedSkills);
-    const ui = useUIStore.getState();
     if (target.kind === 'settings') {
-      useSkillsStore.getState().setSelectedSkill(target.name);
-      ui.setSettingsPage('skills.installed');
-      ui.setSettingsDialogOpen(true);
+      openSkillSettings(target.name, directory);
       leaveWorkStatus?.();
       return;
     }
+    const ui = useUIStore.getState();
     if (runtimeApis?.editor) {
       void runtimeApis.editor.openFile(target.path);
       return;
@@ -233,7 +235,9 @@ export const WorkStatusContextSection: React.FC<Props> = ({ sessionId, directory
   );
   const repositoryIssueItems = React.useMemo(() => repositoryIssueRefs.map((ref) => repositoryThread(ref.thread, ref)), [repositoryIssueRefs]);
   const linkedTrackerEntries = React.useMemo(
-    () => linkedSidebarIssues.flatMap((issue) => (issue.source === 'tracker' ? [{ key: issue.key, identifier: issue.identifier, item: workItem(issue.provider, issue.identifier) }] : [])),
+    () => linkedSidebarIssues.flatMap((issue) => (issue.source === 'tracker'
+      ? [{ key: issue.key, identifier: issue.identifier, item: linkedWorkItem(issue) }]
+      : [])),
     [linkedSidebarIssues],
   );
   const linkedWorkItems = React.useMemo(() => linkedTrackerEntries.map((entry) => entry.item), [linkedTrackerEntries]);
@@ -299,12 +303,13 @@ export const WorkStatusContextSection: React.FC<Props> = ({ sessionId, directory
     [mcpStatus],
   );
 
-  useReportWorkStatusPresence(
-    'context-sources',
-    linked.length > 0 || linkedPlans.length > 0 || loadedSkills.length > 0 || skills.length > 0 || mcpCount > 0 || pinnedCount > 0 || memoryCount > 0,
-  );
+  const hasSources = linked.length > 0 || linkedPlans.length > 0 || loadedSkills.length > 0 || skills.length > 0 || mcpCount > 0 || pinnedCount > 0 || memoryCount > 0;
+  const contextOpen = useUIStore((state) => state.workStatusExpandedSections['context-sources'] === true);
+  const gallery = useSessionImages(sessionId, directory, visible && (contextOpen || !hasSources), contextOpen, session?.revert?.messageID);
+  const present = hasSources || gallery.count > 0;
+  useReportWorkStatusPresence('context-sources', present);
 
-  if (linked.length === 0 && linkedPlans.length === 0 && loadedSkills.length === 0 && skills.length === 0 && mcpCount === 0 && pinnedCount === 0 && memoryCount === 0) {
+  if (!present) {
     return null;
   }
 
@@ -375,7 +380,7 @@ export const WorkStatusContextSection: React.FC<Props> = ({ sessionId, directory
     return (
       <Icon
         name={isLinkedChange(entry) ? 'git-pull-request' : entry.kind === 'tracker' ? trackerPresentation(entry.provider).icon : 'record-circle'}
-        className={cn('size-[13px] shrink-0', color ? 'oc-ref-tint' : 'text-muted-foreground')}
+        className={cn('size-[0.8125rem] shrink-0', color ? 'oc-ref-tint' : 'text-muted-foreground')}
         style={color ? refTintStyle(color) : undefined}
       />
     );
@@ -407,7 +412,7 @@ export const WorkStatusContextSection: React.FC<Props> = ({ sessionId, directory
             }}
             className="-m-0.5 shrink-0 rounded p-0.5 opacity-70 transition-opacity hover:opacity-100 disabled:opacity-40"
           >
-            <Icon name="pushpin-2-fill" className="size-[13px]" style={{ color: 'var(--primary)' }} />
+            <Icon name="pushpin-2-fill" className="size-[0.8125rem]" style={{ color: 'var(--primary)' }} />
           </button>
         </span>
       </TooltipTrigger>
@@ -422,13 +427,16 @@ export const WorkStatusContextSection: React.FC<Props> = ({ sessionId, directory
       icon="stack"
       summary={summaryParts.join(' · ')}
     >
+      {visible && sessionId && directory && gallery.count > 0 ? (
+        <WorkStatusImages key={gallery.owner} sessionId={sessionId} directory={directory} gallery={gallery} />
+      ) : null}
       {linkedPlans.map((plan) => (
         <WorkStatusRow
           key={`plan:${plan.id}`}
           muted
           leading={pinnedPlanIds.has(plan.id)
             ? renderUnpinButton(() => unpinPlan(plan.id))
-            : <Icon name="file-text" className="size-[13px] shrink-0 text-muted-foreground" />}
+            : <Icon name="file-text" className="size-[0.8125rem] shrink-0 text-muted-foreground" />}
           label={<span dir="auto">{plan.title}</span>}
           tooltip={plan.title}
           onClick={projectRef && directory ? () => {
@@ -452,8 +460,7 @@ export const WorkStatusContextSection: React.FC<Props> = ({ sessionId, directory
           tooltip={entry.title ? renderLinkedLabel(entry) : undefined}
           muted
           onClick={(event) => {
-            openTrackerItem(entry.url, directory, event);
-            leaveWorkStatus?.();
+            if (openTrackerItem(entry.url, directory, event) !== 'guest-panel') leaveWorkStatus?.();
           }}
           className="group/linked"
           value={(
@@ -469,7 +476,7 @@ export const WorkStatusContextSection: React.FC<Props> = ({ sessionId, directory
                     }}
                     className="hidden shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:text-foreground group-focus-within/linked:block group-hover/linked:block pointer-coarse:block pointer-coarse:p-2"
                   >
-                    <Icon name="link" className="size-[13px]" />
+                    <Icon name="link" className="size-[0.8125rem]" />
                   </button>
                 </TooltipTrigger>
                 <TooltipContent side="top" sideOffset={4}>{t('references.link.copy')}</TooltipContent>
@@ -487,7 +494,7 @@ export const WorkStatusContextSection: React.FC<Props> = ({ sessionId, directory
                       }}
                       className="shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:text-foreground disabled:opacity-40 disabled:hover:text-muted-foreground pointer-coarse:p-2"
                     >
-                      <Icon name="close" className="size-[13px]" />
+                      <Icon name="close" className="size-[0.8125rem]" />
                     </button>
                   </span>
                 </TooltipTrigger>

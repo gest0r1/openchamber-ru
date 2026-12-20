@@ -1,7 +1,8 @@
 import React from 'react';
 import { useI18n } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
-import { selectAvailableSkillsForDirectory, selectSkillsLoadedForDirectory, useSkillsStore } from '@/stores/useSkillsStore';
+import { selectSkillsLoadedForDirectory, useSkillsStore } from '@/stores/useSkillsStore';
+import { selectSkillsForPicker } from '@/stores/skillPickerRows';
 import { useEffectiveDirectory } from '@/hooks/useEffectiveDirectory';
 import { useComposerConfigDirectory } from '@/hooks/useComposerConfigDirectory';
 import { useUIStore } from '@/stores/useUIStore';
@@ -11,12 +12,14 @@ import { AutocompleteLoadingRow, AutocompleteRowDetail, type AutocompleteScope }
 import { useAutocompleteSelectionScroll } from './composer/ui/useAutocompleteSelectionScroll';
 import { rankSkillAutocompleteItems } from './skillAutocompleteItems';
 import { useHeightMorph } from '@/lib/motion/useSizeMorph';
+import { mcpSkillServer } from '@/components/sections/skills/skillLocations';
 
 interface SkillInfo {
   name: string;
   scope: string;
   source?: string;
   description?: string;
+  path?: string;
 }
 
 const EMPTY_SKILLS: SkillInfo[] = [];
@@ -34,6 +37,7 @@ interface SkillAutocompleteProps {
 
 const skillRowScope = (skill: SkillInfo): AutocompleteScope => {
   if (skill.name === 'openchamber-extensions') return 'openchamber';
+  if (mcpSkillServer(skill)) return 'opencode';
   return skill.scope === 'project' ? 'project' : 'user';
 };
 
@@ -57,20 +61,21 @@ export const SkillAutocomplete = React.forwardRef<SkillAutocompleteHandle, Skill
   const directory = target.status === 'resolved' ? target.directory : null;
   const skills = useSkillsStore((s) => target.status === 'pending'
     ? EMPTY_SKILLS
-    : selectAvailableSkillsForDirectory(s, target.directory));
+    : selectSkillsForPicker(s, target.directory));
   const skillsLoading = useSkillsStore((s) => target.status === 'pending'
     || (Boolean(directory) && !selectSkillsLoadedForDirectory(s, target.directory)));
   const loadSkills = useSkillsStore((s) => s.loadSkills);
 
   React.useEffect(() => {
-    if (directory) void loadSkills(directory);
+    if (directory) void loadSkills(directory, { interactive: true });
   }, [directory, loadSkills]);
 
   const filteredSkills = React.useMemo(() => rankSkillAutocompleteItems(skills, searchQuery), [skills, searchQuery]);
 
+  const listedSkills = filteredSkills.map((skill) => `${skill.name}/${skill.scope}`).join('\n');
   React.useEffect(() => {
     setSelectedIndex(0);
-  }, [filteredSkills]);
+  }, [listedSkills]);
 
   React.useEffect(() => {
     selectedIndexRef.current = selectedIndex;
@@ -143,7 +148,7 @@ export const SkillAutocomplete = React.forwardRef<SkillAutocompleteHandle, Skill
         }}
       >
         <span className="max-w-[60%] shrink-0 truncate font-semibold">{skill.name}</span>
-        <AutocompleteRowDetail scope={skillRowScope(skill)} description={skill.description} />
+        <AutocompleteRowDetail scope={skillRowScope(skill)} extension={mcpSkillServer(skill) ?? undefined} description={skill.description} />
       </div>
     );
   };

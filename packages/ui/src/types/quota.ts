@@ -6,8 +6,6 @@ type BuiltInQuotaProviderId =
   | 'cline-pass'
   | 'github-copilot'
   | 'github-copilot-addon'
-  | 'google'
-  | 'antigravity'
   | 'kimi-for-coding'
   | 'nano-gpt'
   | 'openrouter'
@@ -54,6 +52,7 @@ export interface UsageWindow {
   valueLabel?: string | null;
   value?: UsageWindowValue;
   creditsUsed?: number;
+  credits?: { used: number; limit: number; remaining?: number };
   giftReset?: UsageWindowGiftReset | null;
 }
 
@@ -81,6 +80,14 @@ export interface ConsoleBudgets {
   budgets: ConsoleBudget[];
 }
 
+export interface UsageLimitReset {
+  kind: 'session' | 'weekly' | 'model' | 'general';
+  model?: string;
+  count: number;
+  expiresAt: number | null;
+  spendable?: boolean;
+}
+
 interface ProviderUsage extends UsageWindows {
   models?: Record<string, UsageWindows>;
   consoleBudgets?: ConsoleBudgets;
@@ -94,6 +101,7 @@ export interface ProviderResult {
   error?: string;
   planLabel?: string | null;
   accountLabel?: string | null;
+  accountSource?: 'claude-code' | 'claude-env' | 'codex-cli';
   selection?: string;
   usage: ProviderUsage | null;
   fetchedAt: number;

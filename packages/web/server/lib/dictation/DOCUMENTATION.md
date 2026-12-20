@@ -5,15 +5,27 @@ text-to-speech. The client streams 16 kHz mono PCM16 chunks (base64) over a
 WebSocket while the user speaks; the server buffers them and transcribes each
 segment exactly once, when the segment is committed.
 
+In conversation mode, the client keeps a short lead-in and sends a separate
+stream per utterance after speech stops. It skips optional transcript correction.
+The client runs Silero VAD v5.1.2 in a single-threaded WASM worker with 512 new
+samples and 64 context samples per inference. The model and MIT license are
+bundled in `packages/ui/src/lib/voice` from
+[Silero VAD](https://github.com/snakers4/silero-vad/tree/v5.1.2).
+The configured recognition and speech providers still handle transcription
+and synthesis. Only local voices can prepare audio before a step finishes.
+
 Transcription is deliberately not incremental. Parakeet is an offline model
 trained on whole utterances, so re-decoding the growing buffer to animate a
 live transcript costs O(n^2) work for a result the final decode replaces. The
 composer shows no text while recording and inserts the full transcript on
 stop.
 
-Local TTS (Kokoro and Piper/VITS via sherpa-onnx OfflineTts) runs in the same
-worker process and is exposed as `POST /api/dictation/tts/speak` (JSON
-`{text, speakerId?, speed?, model?, language?, languageSample?}` → WAV bytes; 503 with
+Kokoro and Piper/VITS run in the speech worker via sherpa-onnx OfflineTts, with
+espeak-ng phonemes from `piper-phonemize-node`. HolosTTS runs in its own local
+process with a Ukrainian stress dictionary and IPA converter. Supertonic 3
+and Qwen3-TTS also run locally in separate processes. All use
+`POST /api/dictation/tts/speak` (JSON
+`{text, speakerId?, speed?, pitch?, model?, language?, languageSample?, languageVoices?}` → WAV bytes; 503 with
 `reasonCode` while the model is downloading). TTS models live in the same
 catalog/downloader as STT models (`local/model-catalog.js`
 `LOCAL_TTS_MODEL_CATALOG`) and are managed by the same status/download/delete
@@ -25,11 +37,22 @@ whole message the chunk belongs to, sent by the client with every chunk — or
 of `text` when no sample is given
 (`../tts/language-detect.js`, script plus function-word scoring, no
 dependencies) and keeps the caller's model when it speaks that language;
-otherwise it switches to the catalog model for the language, downloading it on
-first use like any other model, and starts from that model's default speaker
+otherwise it switches to the catalog model for the language and starts from that model's default speaker
 (`defaultSpeakerByLanguage`) instead of the caller's speaker id. A language no
 catalog model covers keeps the caller's model, so text is always spoken. The
 response carries `X-Speech-Model` and `X-Speech-Language`.
+
+In auto mode a matching `languageVoices` entry (`language`, `model`, `speakerId`)
+takes priority over the general selection. Validate the language, bank and
+speaker together. Ignore missing installations except for the default Kokoro
+bank, which supports first-use downloads. Kokoro 1.0 can switch speakers within
+the same model for a different language.
+Ukrainian defaults to HolosTTS. Supertonic 3 is available to automatic selection
+only after installation. Its download POST requires JSON
+`{"acceptedLicense":"OpenRAIL-M-2022-08-18"}`. An existing matching Piper
+voice can cover a missing Supertonic installation. Qwen3-TTS requires manual
+installation and selection. Reading a message cannot install either optional
+model. A missing optional voice returns `models_missing`.
 
 ## Ownership
 
@@ -59,10 +82,13 @@ response carries `X-Speech-Model` and `X-Speech-Language`.
     remote host in enterprise mode — fails before the user dictates. A
     configured `endpointPath` replaces the fixed resource path on each
     committed segment.
+  - `opencode`: each committed segment is WAV sent to the chosen provider
+    and model through OpenCode 2.6's `experimental.generate.transcription`.
+    The OpenCode connection owns credentials. Only the text is inserted.
 - `local/` — worker process + client (IPC, idle shutdown TTL), sherpa
   recognizer engine and segment session (one decode per committed segment),
-  model catalog and downloader. The native `sherpa-onnx-node` addon is only
-  ever loaded inside the worker process.
+  model catalog and downloader. The native `sherpa-onnx-node` and
+  `piper-phonemize-node` addons are only ever loaded inside the worker process.
 - `audio.js` — PCM16 helpers: format parsing, peak, per-frame RMS, WAV
   wrapping, streaming linear resampler.
 
@@ -76,16 +102,36 @@ Server → client: `ready`, `ack {ackSeq}`, `partial {text}`,
 `finish_accepted {timeoutMs}`, `final {text}`,
 `error {error, retryable, reasonCode?}`, `pong`.
 
+`ready.opencodeVoice` announces support for the `opencode` wire option.
+A client checks this at start and on reconnect: an older server would
+interpret the unknown provider as local dictation.
+
 `options` in `start` carries the client-selected provider config:
-`{ provider: 'local' | 'openai-compatible', language?, localModel?,
-openaiCompatible?: { baseUrl, model, apiKey, endpointPath, prompt }, correct? }`. With
+`{ provider: 'local' | 'openai-compatible' | 'opencode', language?, localModel?,
+openaiCompatible?: { baseUrl, model, apiKey, endpointPath, keyProvider, prompt },
+opencode?: { model, prompt }, correct? }`. OpenCode resume identity includes
+the selected provider/model and prompt. Enterprise mode refuses the OpenCode
+source at start and on each commit. With
 `correct: true` the final text goes through the correction pass first, and
 `finish_accepted.timeoutMs` includes its budget (`CORRECTION_TIMEOUT_MS`).
-An empty or
-absent `endpointPath` keeps the OpenAI `/v1/audio/transcriptions` path. A
-non-empty `prompt` goes out as the multipart `prompt` field on every committed
-segment; an empty or absent one sends no field. The local provider takes no
-prompt.
+An empty or absent `endpointPath` keeps the OpenAI `/v1/audio/transcriptions`
+path. At stream start, the server takes `apiKey` from an older client first,
+then the key typed for transcription. The stream keeps that result, even if
+there is no typed key, together with the server address. Later edits to the
+typed key apply to new streams.
+
+If the stream started without a typed key, each committed segment can use an
+OpenCode provider key. An empty `keyProvider` means None. If the field is absent,
+the server looks for one provider with a key at the same origin. It skips that
+lookup if there is no provider approval for the origin. Before sending the
+provider key, the server checks that the approval still covers the current key.
+Only segments that send a provider key use fixed error text and reject a
+transcript that contains the key (`../tts/DOCUMENTATION.md`). A different
+`keyProvider` is a different stream for resume.
+
+A non-empty `prompt` goes out as the multipart `prompt` field on every
+committed segment. An empty or absent one sends no field. The local provider
+takes no prompt.
 
 ### Resume after a dropped connection
 
@@ -115,11 +161,21 @@ from a small cache: the runtime keeps the last `final` texts for
 timer). A `start` naming such an id gets `final` with the same text and no new
 stream, so the text is not lost to a reconnect that came too late.
 
+### Release of an abandoned stream
+
+A stream that receives no `start`, `chunk` or `finish` for 5 minutes
+(`DEFAULT_IDLE_RELEASE_MS`) is closed even while its socket lives, with a
+retryable `error` whose `reasonCode` is `stream_released`. A `chunk` naming a
+stream the server does not hold gets the same reason. The client opens a
+stream under a new id when the microphone delivers or the user confirms, and
+replays all of its buffered audio into it. The new id keeps late replies about
+the released stream from touching its replacement. After `finish` the finalization timeout bounds the stream instead.
+
 ## Segmentation
 
 A dictation is one segment unless it runs long. For local models the manager
 cuts at the first pause after 15 s, or at 25 s without a pause. For the
-OpenAI-compatible provider those bounds are 60 s and 120 s, so its transcription
+server providers those bounds are 60 s and 120 s, so transcription
 has more context. At 16 kHz PCM16, 120 s is under 4 MB of WAV audio, below
 OpenAI's 25 MB upload limit. Other compatible servers may have lower limits.
 The finalization deadline includes audio already committed but still awaiting a
@@ -152,7 +208,7 @@ the user is still speaking, so only the tail is left to transcribe on stop.
   registers the source resolver before loading `worker-runtime.js`. Forked
   processes have their own resolver state even when the parent loaded the hook.
 
-- Never load `sherpa-onnx-node` in the main server process.
+- Never load `sherpa-onnx-node` or `piper-phonemize-node` in the main server process.
 - Transcription happens on commit only; sessions never emit non-final
   transcripts. The `partial` messages a client receives are the concatenation
   of already-committed segments, and exist so a dictation that fails partway
@@ -183,6 +239,10 @@ the user is still speaking, so only the tail is left to transcribe on stop.
   error instead of touching the stream.
 - Model files live under `~/.config/openchamber/speech-models`.
 - Model installation verifies required files in staging before promotion because the installed check only tests file presence. Extraction failures remove staging and the cached archive. Partial destination directories are removed before retry; recognized model-load or Protobuf failures remove the installed copy so the next attempt can download clean files.
+- An open stream keeps its worker session, and any open session keeps the
+  worker and about 1 GB of model alive. Closing a session never starts a
+  worker, and a session whose worker is gone fails before a new worker starts,
+  so neither holds the next worker past its idle TTL.
 - Segment byte and peak counters reset when the manager issues a commit. A delayed `committed` event must preserve audio received since that commit, or the tail can be mistaken for silence and discarded.
 - Finalization waits for every commit the manager issues to be acknowledged and for every segment's final transcript. Counting only echoed events can omit a commit still in flight when the client finishes.
 - The correction deadline covers model resolution and generation because the Small Model's own generation budget starts after resolution and cannot bound a stalled lookup. The finalization budget includes the correction pass after transcription.
@@ -278,19 +338,60 @@ fell from 9.24% to 8.01% on Ukrainian and from 6.85% to 5.50% on English.
 Nemotron 3.5 ASR Streaming, the other candidate, scored 19.5% and 13.5% on the
 same clips.
 
-k2-fsa publishes no sherpa export of Ultra, so the archive is OpenChamber's
-own, in the `asr-models` pre-release: the sherpa v3 export script run on the
-Ultra `.nemo`. Its transcripts match an independent export word for word on
-all 600 clips. A pre-release keeps the desktop updater, which reads the latest
-full release, away from it.
+The archive is OpenChamber's own, in the `asr-models` pre-release: the sherpa
+v3 export script run on the Ultra `.nemo`, with the encoder convolutions kept
+in float32 (next entry). A pre-release keeps the desktop updater, which reads
+the latest full release, away from it.
+
+### Why the Ultra int8 keeps its encoder convolutions in float32
+
+Dynamic int8 quantization gives each weight tensor one scale. The encoder's 24
+depthwise convolutions carry a folded BatchNorm whose per-channel scales are
+far apart, so one scale loses most of their precision; the 5 subsampling
+convolutions suffer the same way. Keeping those 29 small convolutions in
+float32 (k2-fsa/sherpa-onnx#4179) brings int8 within noise of fp16 and fp32
+at int8's size and memory. Measured on 300 FLEURS test clips per language
+through our own recognizer on an M5 Mac with 8 threads (WER in %, RTF under
+background load, so only a rough comparison):
+
+| Build | uk | en | fr | Download | Peak memory | RTF |
+| --- | --- | --- | --- | --- | --- | --- |
+| int8, all convolutions quantized (earlier build) | 8.03 | 5.44 | 6.91 | 487 MB | 2.2–2.5 GB | 0.04–0.06 |
+| int8, convolutions in float32 (shipped) | 6.38 | 4.85 | 6.07 | 487 MB | 2.5–2.6 GB | 0.02–0.05 |
+| fp16 | 6.19 | 4.76 | 6.10 | 1.3 GB | 3.9–4.1 GB | 0.04–0.05 |
+| fp32 | 6.20 | 4.76 | 6.12 | 2.5 GB | 3.0–3.1 GB | 0.03–0.05 |
+
+fp16 is not offered: it doubles the download for no measurable gain, and
+onnxruntime's CPU provider runs it no faster than int8. The int8
+`sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8` that k2-fsa published
+on 2026-11-07 predates #4179 and measures like the earlier build (7.99, 5.31,
+6.89).
 
 To export another model of the Parakeet v3 architecture, run sherpa-onnx's
 `scripts/nemo/parakeet-tdt-0.6b-v3/export_onnx.py` on its `.nemo` in a Python
 3.11 venv with `nemo_toolkit[asr]`, `numpy<2`, `pyarrow<20`, `onnx==1.17.0`
-and `onnxruntime==1.17.1`. The encoder's `url` metadata must contain `tdt`,
-or sherpa-onnx 1.13 refuses the model. Pack it as a `.tar.bz2`, upload it to
-the `asr-models` pre-release, and point the entry's `archiveUrl` in
-`local/model-catalog.js` at it.
+and `onnxruntime==1.17.1`, then quantize the fp32 `encoder.onnx` again with
+`quantize_dynamic(..., nodes_to_exclude=...)` naming every `Conv` node whose
+name contains `/depthwise_conv/` or starts with `/pre_encode/` (29 for v3),
+and copy the encoder's metadata onto the result. The encoder's `url` metadata
+must contain `tdt`, or sherpa-onnx refuses the model. Pack it as a `.tar.bz2`
+whose top directory is a new name, upload it to the `asr-models` pre-release,
+and point the entry's `archiveUrl`, `archiveSha256` and `extractedDir` in
+`local/model-catalog.ts` at it.
+
+### Why a new build of a model gets a new directory and the old one keeps dictating
+
+A rebuilt archive of the same model keeps its model id, so the user's choice
+stays, but gets a new `extractedDir`; the old directory goes into the entry's
+`replacesDirs`. The old build counts as installed, so dictation never waits
+for the new one: the first dictation on the old build starts the new download
+in the background, the worker loads whichever directory the service resolved
+(the engine key includes the directory), and the old directory is deleted
+once the new one is in place, or at the next server start if a running
+engine kept that from working. A failed or checksum-mismatched download
+leaves the old build dictating and is retried at the next server start, like
+the v3 upgrade. Overwriting the old directory in place was rejected: a
+download that failed halfway would leave the user without a model.
 
 The default applies only while the user has not picked a model (the client
 sends an empty `localModel`). Someone who already has v2 installed keeps v2:
@@ -313,7 +414,10 @@ off by default because the text then leaves the machine. Its answer replaces
 the text only when it is about as long as the input (0.6 to 1.5 times):
 anything else is a model that answered or summarized instead of fixing. Any
 failure, a missing Small Model or the 10 s cap returns the text as heard, so
-the pass never costs the user the dictation. The prompt names colloquial
+the pass never costs the user the dictation. A transcript from a server that
+was sent an OpenCode provider's key is corrected like any other, because the
+user chose that Small Model for correction, and the literal-key check on the
+transcript (`../tts/DOCUMENTATION.md`) is all that guards it. The prompt names colloquial
 forms ("шо", "gonna") as speech to keep, because small models otherwise
 "correct" them into the literary form.
 
@@ -371,11 +475,17 @@ A model removed from the catalog (`RETIRED_LOCAL_MODEL_DIRS`) no longer shows
 in Settings, so its files could not be deleted from there and would stay on
 disk forever.
 
-### Why `sherpa-onnx-node` stays on 1.x
+### Why TTS phonemizes outside sherpa-onnx
 
-The sherpa-onnx 2.0 release removed espeak-ng and piper-phonemize (k2-fsa/sherpa-onnx#4055),
-which the Kokoro and Piper voices of local read-aloud use to turn text into
-phonemes (`files.espeakData`). An upgrade has to bring those voices back first.
+sherpa-onnx 2.0 removed espeak-ng and piper-phonemize (k2-fsa/sherpa-onnx#4055)
+and synthesizes Kokoro and Piper only from phonemes it is handed. 1.x could not
+stay: its recognizer JSON left control characters unescaped, so a NUL in a
+transcript cut the JSON short and lost the whole segment. The worker phonemizes
+with `piper-phonemize-node`, the same maintainers' espeak-ng package, using the
+espeak voice from the model's metadata, and passes `phonemeCodepoints`
+(`local/espeak-phonemizer.ts`, `local/kokoro-frontend.ts`). The espeak-ng data
+is the one bundled with that package, built for its espeak-ng version; the
+`espeak-ng-data` folder in each model archive is no longer read.
 
 ### Why the platform package is resolved from `sherpa-onnx-node`'s own tree
 
@@ -419,6 +529,15 @@ The native addon depends on shared libraries in its platform package, so the
 loader prepends that directory to the platform's dynamic-loader search path
 before requiring the addon. Finding the addon alone does not make its shared
 libraries discoverable.
+
+### Why idleness is counted in chunks and not in speech
+
+A live recording sends a chunk every second, silence included, so a pause in
+speech of any length keeps the stream. No chunks for 5 minutes means the
+client lost the stream or the system suspended its microphone. The first has
+nobody to notify; the second loses nothing, because the client keeps every
+segment until the final text. Requiring speech instead would cut off someone
+who stopped to think.
 
 ### Why the worker shuts down while idle and not only on server exit
 

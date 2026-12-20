@@ -12,12 +12,6 @@ export const linearPanelI18n = {
     'tracker.priority.medium': 'Gemiddeld',
     'tracker.priority.low': 'Laag',
   },
-  ru: {
-    'tracker.priority.urgent': 'Срочный',
-    'tracker.priority.high': 'Высокий',
-    'tracker.priority.medium': 'Средний',
-    'tracker.priority.low': 'Низкий',
-  },
   de: {
     'tracker.priority.urgent': 'Dringend',
     'tracker.priority.high': 'Hoch',
@@ -95,5 +89,23 @@ export const linearPanelI18n = {
     'tracker.priority.high': 'גבוהה',
     'tracker.priority.medium': 'בינונית',
     'tracker.priority.low': 'נמוכה',
+  },
+  it: {
+    'tracker.priority.urgent': 'Urgente',
+    'tracker.priority.high': 'Alta',
+    'tracker.priority.medium': 'Media',
+    'tracker.priority.low': 'Bassa',
+  },
+  gl: {
+    "tracker.priority.urgent": "Urxente",
+    "tracker.priority.high": "Alta",
+    "tracker.priority.medium": "Media",
+    "tracker.priority.low": "Baixa",
+  },
+  ru: {
+    'tracker.priority.urgent': "Срочный",
+    'tracker.priority.high': "Высокий",
+    'tracker.priority.medium': "Средний",
+    'tracker.priority.low': "Низкий",
   },
 } as const;

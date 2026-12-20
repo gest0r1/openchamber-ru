@@ -4,10 +4,10 @@ import { create } from 'zustand';
 import { z } from 'zod';
 
 import { useSessionDraftsStore } from '@/stores/useSessionDraftsStore';
-import { listSpaces, readSpaceCatalogProviders, readSpaceCustomProviders, spaceTaskTitleSchema, type SpaceTaskTitle, type SpaceCatalogProvider, type SpaceCustomProvider, type SpaceEntry, type SpaceFailure, type SpaceGrant } from './spaces-api';
+import { listSpaces, readSpaceCatalogProviders, readSpaceCustomProviders, spaceTaskTitleSchema, type SpaceTaskTitle, type SpaceCatalogProvider, type SpaceCustomProvider, type SpaceEntry, type SpaceFailure, type SpaceGrant, type SpaceProgress } from './spaces-api';
 import { spaceIdOfDirectory } from './space-route';
+import { routesToUpstream } from '@/lib/locations/location';
 import { normalizePath } from '@/lib/pathNormalization';
-import type { SpaceProgress } from '@/sync/event-pipeline';
 
 export type SpaceListState = 'complete' | 'partial' | 'stale' | 'unknown';
 
@@ -81,9 +81,15 @@ const EMPTY: ReadonlyMap<string, SpaceMark> = new Map();
 
 const progressAt = new Map<string, number>();
 
+const progressDirectory = (entry: SpaceEntry, { step, spaceId, directory }: SpaceProgress) => {
+  if (directory === undefined) return entry.directory;
+  if (routesToUpstream(directory, `space:${spaceId}`)) return directory;
+  return step === 'ready' ? null : entry.directory;
+};
+
 const withProgress = (entry: SpaceEntry, progress: SpaceProgress & { step: Exclude<SpaceProgress['step'], 'removed'> }): SpaceEntry => (progress.step === 'failed'
   ? { ...entry, state: 'failed', failure: progress.failure }
-  : { ...entry, state: progress.step === 'ready' ? 'running' : 'preparing', step: progress.step === 'ready' ? null : progress.step, failure: null });
+  : { ...entry, directory: progressDirectory(entry, progress), state: progress.step === 'ready' ? 'running' : 'preparing', step: progress.step === 'ready' ? null : progress.step, failure: null });
 
 const withState = (spaces: ReadonlyMap<string, SpaceMark>, spaceId: string, state: SpaceListState): ReadonlyMap<string, SpaceMark> => {
   const current = spaces.get(spaceId);
@@ -265,9 +271,9 @@ export const hasIsolatedSpaces = (): boolean => useSpacesStore.getState().spaces
 
 export const getSpaceMark = (spaceId: string): SpaceMark | null => useSpacesStore.getState().spaces.get(spaceId) ?? null;
 
-const isStoppedEntry = (entry: SpaceEntry | undefined): boolean => entry?.state === 'exited' || entry?.state === 'missing' || entry?.state === 'unreachable';
+export const isStoppedSpaceEntry = (entry: SpaceEntry | undefined): boolean => entry?.state === 'exited' || entry?.state === 'missing' || entry?.state === 'unreachable';
 
-export const isSpaceStopped = (spaceId: string): boolean => isStoppedEntry(useSpacesStore.getState().journey?.get(spaceId));
+export const isSpaceStopped = (spaceId: string): boolean => isStoppedSpaceEntry(useSpacesStore.getState().journey?.get(spaceId));
 
 const spaceTakesNoNewSession = (entry: SpaceEntry | undefined): boolean => entry?.state === 'failed' || entry?.state === 'missing' || entry?.state === 'unreachable';
 
@@ -310,13 +316,13 @@ export const spaceIdsGone = (previous: ReadonlySet<string>, next: ReadonlySet<st
 
 export const useSpaceDirectoryStopped = (directory: string | null | undefined): boolean => {
   const spaceId = spaceIdOfDirectory(directory);
-  return useSpacesStore((state) => spaceId !== null && isStoppedEntry(state.journey?.get(spaceId)));
+  return useSpacesStore((state) => spaceId !== null && isStoppedSpaceEntry(state.journey?.get(spaceId)));
 };
 
 const mergeSidebarSpaces = (marks: ReadonlyMap<string, SpaceMark>, journey: ReadonlyMap<string, SpaceEntry> | null): SpaceMark[] => {
   const merged = Array.from(marks.values(), (mark) => {
     const entry = journey?.get(mark.id);
-    return entry ? { ...mark, taskTitle: entry.taskTitle ?? null } : mark;
+    return entry ? { ...mark, taskTitle: entry.taskTitle ?? null, directory: entry.directory ?? mark.directory } : mark;
   });
   for (const entry of journey?.values() ?? []) {
     if (marks.has(entry.id) || entry.projectDirectory === null || entry.directory === null) continue;

@@ -17,6 +17,8 @@ export type NotificationTemplates = {
   error: { title: string; message: string };
   question: { title: string; message: string };
   subtask: { title: string; message: string };
+  workDone: { title: string; message: string };
+  waitingOnYou: { title: string; message: string };
 };
 
 export type UsageModelGroups = Record<string, {
@@ -74,6 +76,8 @@ export const parseIntegerAtLeast = (min: number): SettingsParser<number> => from
 );
 
 export const parsePositiveInteger = fromSchema(finiteNumber.positive().transform(Math.floor));
+
+export const parsePositiveNumber = fromSchema(finiteNumber.positive());
 
 export const parseNullableFiniteNumber = fromSchema(z.union([z.null(), finiteNumber]));
 
@@ -156,8 +160,8 @@ export const parseRecentEfforts = fromSchema(
       const unique = Array.from(new Set(parsed.data.map(String)));
       if (unique.length > 0) result[key] = unique.slice(0, 5);
     }
-    return result;
-  }).refine((record) => Object.keys(record).length > 0),
+    return Object.keys(result).length > 0 || Object.keys(record).length === 0 ? result : null;
+  }).pipe(z.record(z.string(), z.array(z.string()))),
 );
 
 export const parseLastUsedEfforts = fromSchema(
@@ -173,8 +177,8 @@ export const parseLastUsedEfforts = fromSchema(
       const parsed = nonEmptyTrimmed.safeParse(effort);
       if (parsed.success) result[normalizedKey] = parsed.data;
     }
-    return result;
-  }).refine((record) => Object.keys(record).length > 0),
+    return Object.keys(result).length > 0 || Object.keys(record).length === 0 ? result : null;
+  }).pipe(z.record(z.string(), z.string().nullable())),
 );
 
 export const parseShortcutOverrides = fromSchema(
@@ -195,6 +199,8 @@ const DEFAULT_NOTIFICATION_TEMPLATES: NotificationTemplates = {
   error: { title: 'Error Occurred', message: 'An error occurred while processing your task.' },
   question: { title: 'Input Needed', message: 'Please provide input to continue.' },
   subtask: { title: 'Subtask Complete', message: 'A subtask has finished.' },
+  workDone: { title: '', message: '' },
+  waitingOnYou: { title: '', message: '' },
 };
 
 const notificationTemplateSchema = z.object({
@@ -212,12 +218,16 @@ export const parseNotificationTemplates = fromSchema(
     const error = read('error');
     const question = read('question');
     const subtask = read('subtask');
-    if (!completion && !error && !question && !subtask) return undefined;
+    const workDone = read('workDone');
+    const waitingOnYou = read('waitingOnYou');
+    if (!completion && !error && !question && !subtask && !workDone && !waitingOnYou) return undefined;
     return {
       completion: completion ?? DEFAULT_NOTIFICATION_TEMPLATES.completion,
       error: error ?? DEFAULT_NOTIFICATION_TEMPLATES.error,
       question: question ?? DEFAULT_NOTIFICATION_TEMPLATES.question,
       subtask: subtask ?? DEFAULT_NOTIFICATION_TEMPLATES.subtask,
+      workDone: workDone ?? DEFAULT_NOTIFICATION_TEMPLATES.workDone,
+      waitingOnYou: waitingOnYou ?? DEFAULT_NOTIFICATION_TEMPLATES.waitingOnYou,
     };
   }).pipe(z.custom<NotificationTemplates>((value) => value !== undefined)),
 );
@@ -300,7 +310,7 @@ const skillCatalogSchema = z.object({
   id: nonEmptyTrimmed,
   label: nonEmptyTrimmed,
   source: nonEmptyTrimmed,
-  subpath: trimmed.optional().catch(undefined),
+  subpath: z.string().optional().catch(undefined),
   gitIdentityId: trimmed.optional().catch(undefined),
 });
 
@@ -327,6 +337,7 @@ const nonNegativeFinite = finiteNumber.nonnegative();
 
 const projectEntrySchema = z.object({
   path: nonEmptyTrimmed,
+  membershipVersion: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional().catch(undefined),
   label: nonEmptyTrimmed.optional().catch(undefined),
   labelSource: z.enum(['auto', 'manual']).optional().catch(undefined),
   icon: nonEmptyTrimmed.optional().catch(undefined),
@@ -368,6 +379,7 @@ export const parseProjects = fromSchema(
       seenPaths.add(normalizedPath);
 
       const project: ProjectEntry = { id, path: normalizedPath };
+      if (parsed.data.membershipVersion !== undefined) project.membershipVersion = parsed.data.membershipVersion;
       if (parsed.data.label) project.label = parsed.data.label;
       if (parsed.data.label && parsed.data.labelSource) project.labelSource = parsed.data.labelSource;
       if (parsed.data.icon) project.icon = parsed.data.icon;
@@ -407,16 +419,14 @@ export const parseChatWidth: SettingsParser<'default' | 'wider' | 'full'> = (val
   return legacy.data ? 'full' : 'default';
 };
 
-const activityRenderModeSchema = trimmed.pipe(z.enum(['collapsed', 'text', 'summary']));
-
-export const parseActivityRenderMode: SettingsParser<'collapsed' | 'text' | 'summary'> = (value, raw) => {
-  if (raw.chatRenderMode === 'sorted') return 'collapsed';
-  const direct = activityRenderModeSchema.safeParse(value);
-  return direct.success ? direct.data : undefined;
+export const parseKeepEarlierReplies: SettingsParser<boolean> = (value, raw) => {
+  const direct = z.boolean().safeParse(value);
+  if (direct.success) return direct.data;
+  return raw.activityRenderMode === 'text' && raw.chatRenderMode !== 'sorted' ? true : undefined;
 };
 
 export const parseSttProvider = fromSchema(
-  trimmed.pipe(z.enum(['local', 'openai-compatible', 'server', 'browser', 'wasm'])).transform((provider): 'local' | 'openai-compatible' => {
+  trimmed.pipe(z.enum(['local', 'openai-compatible', 'opencode', 'server', 'browser', 'wasm'])).transform((provider): 'local' | 'openai-compatible' | 'opencode' => {
     if (provider === 'server') return 'openai-compatible';
     if (provider === 'browser' || provider === 'wasm') return 'local';
     return provider;

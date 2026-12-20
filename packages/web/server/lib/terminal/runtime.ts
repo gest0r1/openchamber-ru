@@ -9,7 +9,7 @@ import { createTerminalSocketUpgradeHandler } from './socket-upgrade.js';
 import { sanitizeTerminalHistoryChunk } from './history.js';
 import { terminalPlainText } from './plain-text.js';
 import { consumeTerminalThemeQueries, terminalThemeModeReport } from './theme-response.js';
-import { buildTerminalShellLaunch, createTerminalShellResolver, normalizeTerminalShell } from './shells.js';
+import { buildTerminalShellLaunch, createTerminalShellResolver, normalizeTerminalShell, terminalShellLaunches } from './shells.js';
 import { stripAppImageArgv0Leak, stripAppImageLauncherEnv, resolvePosixPtyLaunch } from '../inherited-env.js';
 import { assignInjectedEnv } from '../injected-env.js';
 import { separatePtyLaunch } from '../root-execution-boundary.js';
@@ -32,7 +32,7 @@ import type { TerminalHistoryPending } from './history.js';
 import type { TerminalThemeMode } from './theme-response.js';
 import type { TerminalWsFrameOptions, TerminalWsJsonObject, TerminalWsJsonValue } from './terminal-ws-protocol.js';
 
-export type TerminalPurpose = { type: 'terminal' } | { type: 'project-action'; actionId: string; executionId: string };
+export type TerminalPurpose = { type: 'terminal' } | { type: 'project-action'; actionId: string; executionId: string; agentSessionId?: string };
 type TerminalStatus = 'running' | 'exited';
 type TerminalBackend = 'bun-pty' | 'node-pty';
 type PtyOptions = IPtyForkOptions & IWindowsPtyForkOptions;
@@ -61,8 +61,8 @@ export interface TerminalRuntimeOptions extends Pick<TerminalShellResolverOption
   server: Pick<Server, 'on' | 'off'>;
   fs: { promises: TerminalShellResolverOptions['fs']['promises'] & { stat(cwd: string): Promise<Pick<Stats, 'isDirectory'>> } };
   path: Pick<typeof nodePath, 'join' | 'resolve'>;
-  uiAuthController?: Pick<ReturnType<typeof createUiAuth>, 'enabled' | 'ensureSessionToken'> | null;
-  tunnelAuthController?: Pick<ReturnType<typeof createTunnelAuth>, 'classifyRequestScope' | 'getActiveTunnelOrigin' | 'getTunnelSessionFromRequest' | 'bindTunnelSession'>;
+  uiAuthController?: Pick<ReturnType<typeof createUiAuth>, 'enabled' | 'socketCredentialOf'> | null;
+  tunnelAuthController?: Pick<ReturnType<typeof createTunnelAuth>, 'classifyRequestScope' | 'getActiveTunnelOrigin' | 'getTunnelSessionFromRequest' | 'bindTunnelSession' | 'hubClientOf' | 'bindHubClient'>;
   buildAugmentedPath: () => string;
   isRequestOriginAllowed: RequestOriginChecker;
   rejectWebSocketUpgrade(socket: Duplex, code: number, reason: string): void;
@@ -75,13 +75,13 @@ export interface TerminalRuntimeOptions extends Pick<TerminalShellResolverOption
   logger?: { warn?: typeof console.warn };
 }
 
-interface TerminalAppearanceInput {
+export interface TerminalAppearanceInput {
   themeMode?: unknown;
   terminalBackground?: unknown;
   terminalForeground?: unknown;
 }
 
-interface TerminalRequestFields extends TerminalAppearanceInput {
+export interface TerminalRequestFields extends TerminalAppearanceInput {
   cwd?: unknown;
   sessionId?: unknown;
   sessionIds?: unknown;
@@ -244,7 +244,7 @@ const normalizePurposeId = (value: string, errorMessage: string) => {
   if (normalized.length > MAX_PURPOSE_ID_CHARS) throw new Error(errorMessage);
   return normalized;
 };
-const normalizeTerminalPurpose = ({ purpose: value }: Pick<TerminalRequestFields, 'purpose'>): TerminalPurpose => {
+const normalizeTerminalPurpose = ({ purpose: value }: Pick<TerminalRequestFields, 'purpose'>, agentSessionId?: string): TerminalPurpose => {
   if (value == null) return TERMINAL_PURPOSE;
   if (!isObjectRecord(value)) throw new Error('Invalid terminal purpose');
   if (value.type === 'terminal') return TERMINAL_PURPOSE;
@@ -257,7 +257,7 @@ const normalizeTerminalPurpose = ({ purpose: value }: Pick<TerminalRequestFields
   const rawExecutionId = value.executionId;
   if (!isString(rawExecutionId)) throw new Error(executionIdError);
   const executionId = normalizePurposeId(rawExecutionId, executionIdError);
-  return { type: 'project-action', actionId, executionId };
+  return agentSessionId ? { type: 'project-action', actionId, executionId, agentSessionId } : { type: 'project-action', actionId, executionId };
 };
 const getSessionPurpose = (session: TerminalSession) => session.purpose ?? TERMINAL_PURPOSE;
 const isPurposeActionMatch = (left: TerminalPurpose, right: TerminalPurpose) => {
@@ -417,13 +417,13 @@ export function createTerminalRuntime({
 
   const spawnPty = async ({ cwd, cols, rows, themeMode, shell, loginShell, mode, command }: TerminalSpawnOptions) => {
     const provider = await getPtyProvider();
-    const resolvedShell = await shellResolver.resolve(shell == null || isText(shell) ? shell : '');
+    const resolvedShell = await shellResolver.resolve(shell == null || isText(shell) ? shell : '', { loginShell });
     const hostEnv = { ...process.env, PATH: buildAugmentedPath() };
     const inheritedEnv = process.getuid?.() !== 0 && environmentRuntime
       ? await environmentRuntime.applyToDirectory(cwd, hostEnv, { refresh: true })
       : hostEnv;
     let lastError = null;
-    for await (const executable of resolvedShell.executables) {
+    for await (const { executable, loginShell: login } of terminalShellLaunches(resolvedShell, loginShell)) {
       try {
         const env: NodeJS.ProcessEnv = { ...inheritedEnv, TERM: 'xterm-256color', COLORTERM: 'truecolor', COLORFGBG: themeMode === 'light' ? '0;15' : '15;0' };
         assignInjectedEnv(env, { OPENCHAMBER_EMBEDDED_TERMINAL: '1' });
@@ -431,7 +431,7 @@ export function createTerminalRuntime({
         delete env.BASH_XTRACEFD; delete env.BASH_ENV; delete env.ENV; delete env.ELECTRON_RUN_AS_NODE;
         stripAppImageArgv0Leak(env);
         stripAppImageLauncherEnv(env);
-        const shellLaunch = buildTerminalShellLaunch(executable, { mode, command, loginShell });
+        const shellLaunch = buildTerminalShellLaunch(executable, { mode, command, loginShell: login });
         const launch = resolvePosixPtyLaunch(shellLaunch.executable, shellLaunch.args);
         const options: PtyOptions = { name: 'xterm-256color', cwd, cols, rows, env };
         if (process.platform === 'win32') options.useConpty = true;
@@ -627,14 +627,14 @@ export function createTerminalRuntime({
     return { session, ptyProcess: spawned.process };
   };
 
-  const createSession = async ({ sessionId, cwd, cols = 80, rows = 24, themeMode, terminalBackground, terminalForeground, shell = 'auto', loginShell = false, mode, command, purpose }: TerminalRequestFields): Promise<TerminalSession> => {
+  const createSession = async ({ sessionId, cwd, cols = 80, rows = 24, themeMode, terminalBackground, terminalForeground, shell = 'auto', loginShell = false, mode, command, purpose }: TerminalRequestFields, agentSessionId?: string): Promise<TerminalSession> => {
     if (shutdownPromise) throw new Error('Terminal runtime is shutting down');
     if (!validateSize(cols, 1000) || !validateSize(rows, 500)) throw new Error('Invalid terminal dimensions');
     if (!isBoolean(loginShell)) throw new Error('Invalid terminal login mode');
     const normalizedShell = isText(shell) ? normalizeTerminalShell(shell) : null;
     if (!normalizedShell) throw new Error('Invalid terminal shell');
     const launchMode = normalizeCreateMode({ mode, command });
-    const normalizedPurpose = normalizeTerminalPurpose({ purpose });
+    const normalizedPurpose = normalizeTerminalPurpose({ purpose }, agentSessionId);
     const id = isText(sessionId) && sessionId.trim() ? sessionId.trim() : randomUUID();
     if (id.length > 128) throw new Error('Invalid terminal session id');
     const existing = sessions.get(id);
@@ -901,18 +901,17 @@ export function createTerminalRuntime({
     } catch (error) { res.status(400).json(errorBody(hasErrorFields(error) ? error : undefined, 'Failed to restart terminal')); }
     finally { if (pendingSessionRestarts.get(session.id) === restart) pendingSessionRestarts.delete(session.id); }
   });
-  app.delete('/api/terminal/:sessionId', async (req, res) => {
-    const sessionId = req.params.sessionId;
+  const closeTerminal = async (sessionId: string | undefined) => {
     const session = sessionId === undefined ? undefined : sessions.get(sessionId);
     if (!session) {
       const pending = sessionId === undefined ? undefined : pendingSessionCreates.get(sessionId);
-      if (!pending) return res.status(404).json({ error: 'Terminal session not found' });
+      if (!pending) return false;
       pending.cancelled = true;
       try { await pending.promise; }
       catch (error) {
         if (!hasErrorFields(error) || error.message !== 'Terminal session was closed during creation') throw error;
       }
-      return res.json({ success: true });
+      return true;
     }
     sessions.delete(session.id);
     announceSessionsChanged();
@@ -920,8 +919,9 @@ export function createTerminalRuntime({
     session.retired = true;
     closeAttachments(session.id, 'CLOSED', 'Terminal closed');
     await terminateProcess(session.process);
-    res.json({ success: true });
-  });
+    return true;
+  };
+  app.delete('/api/terminal/:sessionId', async (req, res) => (await closeTerminal(req.params.sessionId) ? res.json({ success: true }) : res.status(404).json({ error: 'Terminal session not found' })));
   app.post('/api/terminal/force-kill', (req, res) => {
     const { sessionId, cwd } = hasRequestFields(req.body) ? req.body : {}; let killedCount = 0;
     const killedSessionIds = [];
@@ -937,7 +937,7 @@ export function createTerminalRuntime({
     const now = Date.now();
     for (const [id, session] of sessions) {
       const attached = [...connections].some((connection) => connection.attachments.has(id));
-      if (!attached && now - session.lastActivity > IDLE_TIMEOUT_MS) {
+      if (!attached && !(session.status === 'running' && 'agentSessionId' in getSessionPurpose(session)) && now - session.lastActivity > IDLE_TIMEOUT_MS) {
         sessions.delete(id); session.retired = true; discardOutput(session); closeAttachments(id, 'IDLE_TIMEOUT', 'Terminal expired after being idle'); void terminateProcess(session.process, true);
         announceSessionsChanged();
       }
@@ -975,5 +975,5 @@ export function createTerminalRuntime({
     if (!shutdownPromise) shutdownPromise = stop();
     return shutdownPromise;
   };
-  return { shutdown, listTerminals, readTerminal };
+  return { shutdown, listTerminals, readTerminal, closeTerminal, createSession: (fields: TerminalRequestFields, agentSessionId?: string) => createSession(fields, agentSessionId).then(({ id }) => id) };
 }

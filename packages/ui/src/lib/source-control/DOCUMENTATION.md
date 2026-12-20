@@ -183,10 +183,24 @@ account or anonymous identity on a non-HTTPS remote, or an SSH-key identity on a
 non-SSH remote is disabled with a localized reason (`describeIdentityApplicability`)
 and never proposed. The instance's separate SSH address (`instanceSshUrl`) counts as
 its host for an SSH remote, so a Gitea or Forgejo instance whose `SSH_DOMAIN`
-differs from its web address still serves its own repositories.
+differs from its web address, or a GitLab whose `gitlab_ssh_host` does, still
+serves its own repositories.
+An SCP remote on an SSH alias (`git@gh-work:owner/repo`) counts as the host the
+server resolved it to: binding reads and the repository context carry it as the
+remote's `sshHostName`, and `identityApplicability`, `resolveSourceControlTarget`
+and the links built from them compare it with the instance's hostname, the
+same rule the server's binding check applies. The client never reads SSH
+configuration itself; a remote without `sshHostName` (from `/api/git/remotes`,
+or a server that does not send it) matches only by its written host, so the
+Git panel's header copies the read's value onto its remotes by name and
+address (`withRepositorySshHostNames`).
 Remote recognition compares the separate SSH address only with SSH remotes,
 using normalized hostname and SSH port. SCP, omitted port and explicit port 22
-have the same default-port identity. An HTTP(S) remote on an SSH-only host
+have the same default-port identity. When nothing else matches, an SSH remote
+on the host of exactly one instance without a separate SSH address belongs to
+that instance whatever its SSH port: GitLab serves SSH on
+`gitlab_shell_ssh_port` (`ssh://git@host:2222/...`), and the server matches an
+SSH remote by hostname, ignoring case but keeping a trailing dot. An HTTP(S) remote on an SSH-only host
 produces neither a provider identity nor a repository link.
 SCP detection excludes URLs with a scheme, because an HTTPS URL also has a
 colon-separated form that can otherwise look like SCP.
@@ -298,6 +312,11 @@ not mutate the repository. No recovery path plans or executes an operation. This
 includes checkout hydration: a restored reference is queried by ID and never
 resumed automatically.
 
+The optional push in Commit and switch carries its original server visit through
+destination choice, planning, and the final pre-execute durability write. An
+execute request already sent can finish on its server. Its recorded reference
+remains available for read-only recovery if the old visit cannot settle it.
+
 The versioned `sessionStorage` record contains at most 64 references. Each holds
 the operation ID and kind, server runtime identity, repository ID, and SHA-256
 digests of the client runtime key and immutable public target. New records also
@@ -398,6 +417,14 @@ Invariants:
   may send reads as its closest known meaning: an unknown change-request term as
   `pullRequest`, an unknown CI term as `checks`, an unknown auth method is
   dropped, an unknown settings field kind as `unknown`, a missing feature as off.
+- `reviewDismissal.ts` reads the dismissal capability a descriptor publishes.
+  `reviewDismiss` names who may dismiss: `others` for a review the
+  viewer did not write, `own` for withdrawing the viewer's own approval, absent
+  for no dismissal control at all; `reviewUndismiss: true` adds restoring a
+  dismissed review, which only the Gitea family does. `reviewSummary.ts` holds the
+  review row every surface reads (`RepositoryReferenceReview`), carried by
+  `RepositoryReferenceDetail.pull.reviews` and by `ChangeRequestContext.reviews`,
+  the path a host without a reference detail sends them on.
   The change-review features (*Change-based review hosts* below) read a
   missing or unknown value as the behavior every older host has:
   `reviewModel: 'verdict'`, `revisions`, `submitRequirements` and
@@ -453,6 +480,11 @@ Invariants:
   without dropping the provider, and nothing renders the marker yet. VS Code
   has no OpenChamber event stream and an empty provider list, so it never
   shows extension providers.
+- On window focus, the hook rechecks registered service-login hosts that last
+  reported disconnected. If a status read is already pending, focus requests
+  one follow-up only when that read still reports disconnected. The auth store
+  drops the follow-up if the read or runtime was superseded, or the host was
+  removed. The pending read may have sampled the service before sign-in.
 - A refresh that answers the list already held keeps the held `ordered` and
   `byId` objects (and the auth store keeps an unchanged `identities` array), so
   a reconnect or resume does not rebuild every sidebar row's link matcher.

@@ -1,10 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { dirname, join, relative, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { wait } from "../perf/cdp.mjs"
 import { DEEP_QUERY } from "./browser.mjs"
-import { PROFILE_KEYS } from "./stand.mjs"
+import { PROFILE_KEYS, gitIn } from "./stand.mjs"
 import { fixtureCommand } from "../perf/shell-command.mjs"
 
 const DEFAULT_TIMEOUT_MS = 20_000
@@ -63,9 +63,13 @@ const timeoutOf = (step) => step.timeout ? step.timeout * 1000 : DEFAULT_TIMEOUT
 
 const projectPath = (ctx, file) => join(ctx.stand.project, file)
 
-const waitForReady = async (ctx) => {
-  const ready = await ctx.page.poll(ctx.page.phone ? PHONE_READY : READY, READY_TIMEOUT_MS)
-  if (!ready) fail("the app did not show its composer")
+const waitForReady = async (ctx, subsession = false) => {
+  const condition = subsession
+    ? [ "chat.parent", "chat.readOnlyBanner" ].map((on) =>
+      `!!document.querySelector(${JSON.stringify(resolveTarget({ on }, ctx).selector)})`).join(" && ")
+    : ctx.page.phone ? PHONE_READY : READY
+  const ready = await ctx.page.poll(condition, READY_TIMEOUT_MS)
+  if (!ready) fail(subsession ? "the app did not show the subagent's read-only chat" : "the app did not show its composer")
   await ctx.page.moveMouseAway()
 }
 
@@ -78,7 +82,7 @@ const sessionStatus = async (ctx, id) => {
 }
 
 const visibleState = async (ctx, target) => ctx.page.evaluate(`(() => {
-  const all = ${DEEP_QUERY}(${JSON.stringify(target.selector)}).length
+  const all = ${ctx.page.query({ ...target, all: true, inView: false })}.length
   const shown = ${ctx.page.query(target)}
   return { all, shown: shown.length, texts: shown.slice(0, 4).map((element) => (element.innerText ?? "").trim().replace(/\\s+/g, " ").slice(0, 80)), disabled: shown.map((element) => element.disabled === true || element.getAttribute("aria-disabled") === "true") }
 })()`)
@@ -111,10 +115,10 @@ const expectText = (actual, step, what) => {
 
 // Files a step hands to the page (a drop from the desktop, a file picker),
 // written next to the scenario's artifacts, outside the project.
-const scratchFiles = (files, ctx) => files.map(({ name, content }) => {
+const scratchFiles = (files, ctx) => files.map(({ name, content, base64 }) => {
   const file = join(ctx.dir, "scratch", name)
   mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, Array.isArray(content) ? content.join("\n") : content)
+  writeFileSync(file, base64 === undefined ? (Array.isArray(content) ? content.join("\n") : content) : Buffer.from(base64, "base64"))
   return file
 })
 
@@ -159,8 +163,44 @@ const ACTIONS = {
     if (!await ctx.page.selectVisibleTerminal(resolveTarget(step, ctx), timeoutOf(step))) fail("the terminal had no selectable grid")
   },
   async "session.create"(step, ctx) {
+    if (step.parent) {
+      const parentID = sessionId({ session: step.parent }, ctx)
+      const response = await fetch(`${ctx.stand.apiUrl}/api/session`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ parentID, title: step.title ?? `verify ${step.as}` }),
+        signal: AbortSignal.timeout(timeoutOf(step)),
+      })
+      if (!response.ok) fail(`creating the subagent session answered ${response.status}`)
+      const { data } = await response.json()
+      ctx.vars[step.as] = data.id
+      return
+    }
     const created = ctx.stand.cli(["create", "--title", step.title ?? `verify ${step.as}`])
     ctx.vars[step.as] = created.sessionId
+  },
+  async "session.seedMetadata"(step, ctx) {
+    const id = Object.hasOwn(ctx.vars, step.session) ? ctx.vars[step.session] : null
+    if (!id?.startsWith("ses_")) fail("session.seedMetadata needs a session created by this scenario")
+    const response = await fetch(`${ctx.stand.apiUrl}/api/openchamber/sessions/${encodeURIComponent(id)}/metadata`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ patch: step.patch }),
+      signal: AbortSignal.timeout(timeoutOf(step)),
+    })
+    if (!response.ok) fail(`seeding session metadata answered ${response.status}`)
+    await response.body?.cancel()
+  },
+  async "session.notice"(step, ctx) {
+    if (!step.text || !step.description) fail("session.notice needs text and description")
+    const response = await fetch(`${ctx.stand.apiUrl}/api/session/${encodeURIComponent(sessionId(step, ctx))}/synthetic`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: step.text, description: step.description, delivery: "steer", resume: false }),
+      signal: AbortSignal.timeout(timeoutOf(step)),
+    })
+    if (!response.ok) fail(`the session notice answered ${response.status}`)
+    await response.body?.cancel()
   },
   async "session.send"(step, ctx) {
     const args = ["send", "--session", sessionId(step, ctx), "--prompt", step.prompt, "--model", step.model ?? ctx.defaultModel, "--wait", "--timeout", String(step.timeout ?? 90)]
@@ -210,6 +250,19 @@ const ACTIONS = {
   },
   async "file.delete"(step, ctx) {
     rmSync(projectPath(ctx, step.path), { force: true })
+  },
+  async "repository.create"(step, ctx) {
+    const directory = projectPath(ctx, step.path ?? "")
+    const inside = relative(ctx.stand.project, directory)
+    if (!inside || inside === ".." || inside.startsWith(`..${sep}`)) fail("repository.create needs a path inside the project")
+    mkdirSync(directory, { recursive: true })
+    gitIn(directory, ["init", "-q", "-b", "main"])
+    for (const [file, content] of Object.entries(step.files ?? {})) {
+      mkdirSync(dirname(join(directory, file)), { recursive: true })
+      writeFileSync(join(directory, file), Array.isArray(content) ? content.join("\n") : content)
+    }
+    gitIn(directory, ["add", "-A"])
+    gitIn(directory, ["commit", "-q", "--allow-empty", "-m", `Start ${step.path}`])
   },
   async "file.expect"(step, ctx) {
     const file = projectPath(ctx, step.path)
@@ -276,9 +329,10 @@ const ACTIONS = {
     const query = step.session ? `?session=${encodeURIComponent(sessionId(step, ctx))}` : ""
     if (step.phone) await ctx.page.usePhone()
     await ctx.page.navigate(`${ctx.stand.uiUrl}/${ctx.page.phone ? "mobile.html" : ""}${query}`)
-    await waitForReady(ctx)
-    if (step.session && !ctx.page.phone) {
-      const shown = await ctx.page.poll(`!!document.querySelector('[data-session-row="${sessionId(step, ctx)}"][aria-current="page"]')`, READY_TIMEOUT_MS)
+    await waitForReady(ctx, step.subsession)
+    if (step.session && !ctx.page.phone && !step.subsession) {
+      const selector = `[data-session-row="${sessionId(step, ctx)}"][aria-current="page"]`
+      const shown = await ctx.page.poll(`!!document.querySelector(${JSON.stringify(selector)})`, READY_TIMEOUT_MS)
       if (!shown) fail(`session ${step.session} did not open`)
     }
   },
@@ -286,8 +340,10 @@ const ACTIONS = {
     await ctx.page.reload()
     if (step.ready !== false) await waitForReady(ctx)
   },
-  async click(step, ctx) {
-    const point = await ctx.page.click(resolveTarget(step, ctx), timeoutOf(step), { button: ["right", "long"].includes(step.button) ? step.button : "left", count: step.clicks ?? 1, modifiers: step.mods ?? [], onCovered: step.dismissToasts ? (deadline) => ACTIONS["toast.dismiss"](step, ctx, deadline) : undefined })
+  async click(step, ctx, allowCover) {
+    const target = resolveTarget(step, ctx)
+    if (allowCover) target.allowCover = allowCover
+    const point = await ctx.page.click(target, timeoutOf(step), { button: ["right", "long"].includes(step.button) ? step.button : "left", count: step.clicks ?? 1, modifiers: step.mods ?? [], onCovered: step.dismissToasts ? (deadline) => ACTIONS["toast.dismiss"](step, ctx, deadline) : undefined })
     if (!point) fail(`nothing to click: ${describe(step)} is not visible`)
     if (!point.hits) fail(`nothing to click: ${describe(step)} stays covered by another element`)
   },
@@ -333,7 +389,13 @@ const ACTIONS = {
     await ctx.page.endHtmlDrag(point)
   },
   async chooseFiles(step, ctx) {
-    await ctx.page.armFileChooser(scratchFiles(step.files, ctx))
+    await ctx.page.armFileChooser(scratchFiles(step.files, ctx), step.capture)
+  },
+  async fileChooserDone(step, ctx) {
+    const deadline = Date.now() + timeoutOf(step)
+    while (!ctx.page.fileChooserSettled && Date.now() < deadline) await wait(150)
+    if (!ctx.page.fileChooserSettled) fail("the file chooser did not finish")
+    if (ctx.page.fileChooserError) fail(ctx.page.fileChooserError)
   },
   async download(step, ctx) {
     const deadline = Date.now() + timeoutOf(step)
@@ -413,8 +475,8 @@ const ACTIONS = {
   },
   async gone(step, ctx) {
     const target = resolveTarget(step, ctx)
-    const { ok, state } = await waitForState(ctx, target, (current) => current.shown === 0, timeoutOf(step))
-    if (!ok) fail(`expected ${describe(step)} to disappear; still ${stateLine(state)}`)
+    const { ok, state } = await waitForState(ctx, target, (current) => (step.detached ? current.all : current.shown) === 0, timeoutOf(step))
+    if (!ok) fail(`expected ${describe(step)} to ${step.detached ? "leave the page" : "disappear"}; still ${step.detached ? `${state.all} in the page` : stateLine(state)}`)
   },
   async steady(step, ctx) {
     const target = resolveTarget(step, ctx)
@@ -476,8 +538,15 @@ const ACTIONS = {
   },
   async remember(step, ctx) {
     const target = resolveTarget(step, ctx)
-    const value = await ctx.page.evaluate(`(${ctx.page.query(target)}[${target.index}] ?? null)?.getAttribute(${JSON.stringify(step.attr)}) ?? null`)
-    if (value === null) fail(`${describe(step)} has no ${step.attr}`)
+    const property = step.property ?? step.attr
+    const read = step.property
+      ? `getComputedStyle(element).getPropertyValue(${JSON.stringify(property)}).trim()`
+      : `element.getAttribute(${JSON.stringify(property)})`
+    const value = await ctx.page.evaluate(`(() => {
+      const element = ${ctx.page.query(target)}[${target.index}]
+      return element ? ${read} : null
+    })()`)
+    if (value === null || (step.property && !value)) fail(`${describe(step)} has no ${property}`)
     ctx.vars[step.as] = value
   },
   async clipboard(step, ctx) {
@@ -520,6 +589,7 @@ const ACTIONS = {
   async style(step, ctx) {
     if (!step.property || step.equals === undefined) fail("style needs a CSS property and an equals value")
     const target = resolveTarget(step, ctx)
+    const expected = fill(step.equals, step, ctx.vars)
     const deadline = Date.now() + timeoutOf(step)
     let actual = null
     do {
@@ -527,14 +597,18 @@ const ACTIONS = {
         const element = ${ctx.page.query(target)}[${target.index}]
         return element ? getComputedStyle(element).getPropertyValue(${JSON.stringify(step.property)}).trim() : null
       })()`)
-      if (actual === step.equals) return
+      if (actual === expected) return
       if (Date.now() >= deadline) break
       await wait(150)
     } while (Date.now() < deadline)
-    fail(`${describe(step)} ${step.property} is ${JSON.stringify(actual)}, expected ${JSON.stringify(step.equals)}`)
+    fail(`${describe(step)} ${step.property} is ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`)
   },
   async pause(step) {
     await wait(step.ms)
+  },
+  async "click.at"(step, ctx) {
+    if (!step.to?.on) fail("click.at needs \"to\" with the allowed cover's \"on\"")
+    await ACTIONS.click(step, ctx, resolveTarget(step.to, ctx).selector)
   },
 }
 

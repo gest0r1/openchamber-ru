@@ -75,4 +75,19 @@ export const connectionHeartbeatI18n = {
     'mobile.instances.heartbeat.latencyAria': 'זמן תגובה {ms} אלפיות שנייה',
     'mobile.instances.heartbeat.noAnswer': 'אין תשובה',
   },
+  it: {
+    'mobile.instances.heartbeat.latency': '{ms} ms',
+    'mobile.instances.heartbeat.latencyAria': 'Tempo di risposta {ms} ms',
+    'mobile.instances.heartbeat.noAnswer': 'Nessuna risposta',
+  },
+  gl: {
+    "mobile.instances.heartbeat.latency": "{ms} ms",
+    "mobile.instances.heartbeat.latencyAria": "Tempo de resposta {ms} ms",
+    "mobile.instances.heartbeat.noAnswer": "Sen resposta",
+  },
+  ru: {
+    'mobile.instances.heartbeat.latency': "{ms} мс",
+    'mobile.instances.heartbeat.latencyAria': "Время отклика: {ms} мс",
+    'mobile.instances.heartbeat.noAnswer': "Нет ответа",
+  },
 } as const;

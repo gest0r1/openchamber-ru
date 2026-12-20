@@ -7,6 +7,7 @@ export type SessionActivityPhase = 'active' | 'settled';
 
 export type SessionOrderingMutation =
   | { type: 'observe'; sessionId: string; phase: SessionActivityPhase }
+  | { type: 'promote'; sessionId: string }
   | { type: 'remove'; sessionId: string };
 
 type SessionOrderingState = {
@@ -48,6 +49,14 @@ export const promoteRestoredSessionOrdering = (sessionId: string): void => {
   promoteSessions([sessionId]);
 };
 
+export const promoteSessionAttentionOrdering = (sessionIds: Iterable<string>): void => {
+  const mutations: SessionOrderingMutation[] = [];
+  for (const sessionId of sessionIds) {
+    if (sessionId) mutations.push({ type: 'promote', sessionId });
+  }
+  applySessionOrderingMutations(mutations);
+};
+
 export const observeSessionActivityEvent = (
   sessionId: string,
   phase: SessionActivityPhase,
@@ -70,6 +79,12 @@ export const applySessionOrderingMutations = (
         rankById ??= new Map(currentRanks);
         rankById.delete(mutation.sessionId);
       }
+      continue;
+    }
+
+    if (mutation.type === 'promote') {
+      rankById ??= new Map(currentRanks);
+      rankById.set(mutation.sessionId, nextRank());
       continue;
     }
 
@@ -184,6 +199,7 @@ export const compareSessionsByLifecycleOrder = (
   right: Session,
   pinnedSessionIds: Set<string>,
   rankById: ReadonlyMap<string, number>,
+  sameParent = parentIdOf(left) === parentIdOf(right),
 ): number => {
   const leftPinned = isSessionPinned(pinnedSessionIds, sessionDirectory(left), left.id);
   const rightPinned = isSessionPinned(pinnedSessionIds, sessionDirectory(right), right.id);
@@ -191,7 +207,7 @@ export const compareSessionsByLifecycleOrder = (
 
   const leftFallback = baselineRank(left, leftPinned);
   const rightFallback = baselineRank(right, rightPinned);
-  if (parentIdOf(left) === parentIdOf(right)) {
+  if (sameParent) {
     const rankDelta = getSessionLifecycleOrderValue(right, rankById, rightPinned)
       - getSessionLifecycleOrderValue(left, rankById, leftPinned);
     if (rankDelta !== 0) return rankDelta;

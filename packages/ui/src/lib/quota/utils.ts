@@ -5,7 +5,7 @@ import type { TimeFormatPreference } from '@/stores/useUIStore';
 import { getCurrentIntlLocale, type I18nKey, type I18nParams } from '@/lib/i18n';
 import type { UsageWindow, UsageWindowValue } from '@/types/quota';
 
-const t = (key: Parameters<typeof formatMessage>[1]) => formatMessage(useI18nStore.getState().dictionary, key);
+const t = (key: Parameters<typeof formatMessage>[1], params?: Parameters<typeof formatMessage>[2]) => formatMessage(useI18nStore.getState().dictionary, key, params);
 
 export const clampPercent = (value: number | null): number | null => {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -21,15 +21,25 @@ export const formatPercent = (value: number | null): string => {
   return `${Math.round(value)}%`;
 };
 
+const formatCredits = (value: number): string => (
+  (Math.round(value * 10) / 10).toLocaleString('en-US', { maximumFractionDigits: 1 })
+);
+
+type QuotaDisplayMode = 'usage' | 'remaining';
+
 export const formatQuotaValueLabel = (
-  window: Pick<UsageWindow, 'valueLabel' | 'creditsUsed'>,
+  window: Pick<UsageWindow, 'valueLabel' | 'creditsUsed' | 'credits'>,
   percent: number | null,
   translate: (key: I18nKey, params?: I18nParams) => string,
+  mode: QuotaDisplayMode = 'usage',
 ): string => {
   if (window.creditsUsed !== undefined) {
-    const rounded = Math.round(window.creditsUsed * 10) / 10;
-    const credits = rounded.toLocaleString('en-US', { maximumFractionDigits: 1 });
-    return translate('quota.value.creditsUsed', { credits });
+    return translate('quota.value.creditsUsed', { credits: formatCredits(window.creditsUsed) });
+  }
+  if (window.credits) {
+    const { used, limit, remaining = Math.max(0, Math.round((limit - used) * 1e6) / 1e6) } = window.credits;
+    const shown = mode === 'remaining' ? remaining : used;
+    return `${formatCredits(shown)} / ${formatCredits(limit)}`;
   }
   return window.valueLabel ?? formatPercent(percent);
 };
@@ -58,9 +68,10 @@ export const formatQuotaWindowValueLabel = (
   window: UsageWindow,
   percent: number | null,
   translate: (key: I18nKey, params?: I18nParams) => string,
+  mode: QuotaDisplayMode = 'usage',
 ): string => {
   const value = window.value;
-  if (!value) return formatQuotaValueLabel(window, percent, translate);
+  if (!value) return formatQuotaValueLabel(window, percent, translate, mode);
   return formatStructuredQuotaValue(value, translate);
 };
 
@@ -75,7 +86,9 @@ export const formatQuotaRowValue = (
 };
 
 const MINUTE_MS = 60_000;
-const WEEK_MS = 7 * 24 * 60 * MINUTE_MS;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+const WEEK_MS = 7 * DAY_MS;
 const roundToMinute = (timestamp: number): number => Math.round(timestamp / MINUTE_MS) * MINUTE_MS;
 
 const getQuotaResetDate = (resetAt: number, providerId: string | undefined, now: Date): Date => {
@@ -142,10 +155,48 @@ export const formatQuotaResetShort = (
   return formatDateTimeForPreference(resetDate, timeFormatPreference, { month: 'short', day: 'numeric' });
 };
 
+export const formatQuotaResetDuration = (
+  resetAt: number | null,
+  { now = Date.now() }: { now?: Date | number } = {},
+): string | null => {
+  if (!resetAt || !Number.isFinite(resetAt)) return null;
+  const remaining = resetAt - (now instanceof Date ? now.getTime() : now);
+  if (remaining <= 0) return null;
+  if (remaining < MINUTE_MS) {
+    return t('quota.reset.lessThanMinute');
+  }
+  if (remaining < HOUR_MS) {
+    return t('common.relative.minutesAgoCompact', { count: Math.floor(remaining / MINUTE_MS) });
+  }
+  if (remaining < DAY_MS) {
+    const hours = Math.floor(remaining / HOUR_MS);
+    const minutes = Math.floor((remaining - hours * HOUR_MS) / MINUTE_MS);
+    return minutes === 0
+      ? t('common.relative.hoursAgoCompact', { count: hours })
+      : t('common.duration.hoursMinutesCompact', { hours, minutes });
+  }
+  const days = Math.floor(remaining / DAY_MS);
+  if (remaining < WEEK_MS) {
+    const hours = Math.floor((remaining - days * DAY_MS) / HOUR_MS);
+    return hours === 0
+      ? t('common.relative.daysAgoCompact', { count: days })
+      : t('common.duration.daysHoursCompact', { days, hours });
+  }
+  return t('common.relative.daysAgoCompact', { count: days });
+};
+
+export const formatQuotaResetRelative = (
+  resetAt: number | null,
+  options: { now?: Date | number } = {},
+): string | null => {
+  const duration = formatQuotaResetDuration(resetAt, options);
+  return duration === null ? null : t('quota.reset.inDuration', { duration });
+};
+
 export const compactQuotaValueLabel = (label: string): string => (
-  label.replace(/\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{5,}(?:\.\d+)?/g, (match) => {
+  label.replace(/\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{4,}(?:\.\d+)?/g, (match) => {
     const value = Number(match.replace(/,/g, ''));
-    return Number.isFinite(value) && value >= 10_000 ? formatCompactNumber(value) : match;
+    return Number.isFinite(value) && value >= 1_000 ? formatCompactNumber(value) : match;
   })
 );
 
@@ -164,7 +215,7 @@ export const resolveUsageTone = (percent: number | null): 'safe' | 'warn' | 'cri
 
 export const formatWindowLabel = (label: string): string => {
   if (label === '5h') return t('quota.window.5h');
-  if (label === '7d') return t('quota.window.7d');
+  if (label === '7d') return t('quota.window.weekly');
   if (label === 'extra_usage') return t('quota.window.extraUsage');
   if (label === 'weekly') return t('quota.window.weekly');
   if (label === 'daily') return t('quota.window.daily');

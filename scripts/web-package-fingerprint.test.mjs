@@ -15,6 +15,7 @@ test('web fingerprint reads a Git tree larger than the default 1 MiB subprocess 
       sha: index.toString(16).padStart(40, '0'),
       path: `packages/ui/src/buffer-fixture/${index.toString().padStart(6, '0')}-${'long'.repeat(15)}.ts`,
     }));
+    records.push({ mode: '100644', sha: 'a'.repeat(40), path: 'packages/account-core/src/index.ts' });
     const output = records.map(({ mode, sha, path: p }) => `${mode} blob ${sha}\t${p}\0`).join('');
     assert.ok(Buffer.byteLength(output) > 1024 * 1024);
     const git = path.join(dir, 'git');

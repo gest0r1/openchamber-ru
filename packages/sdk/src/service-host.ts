@@ -10,12 +10,33 @@
  */
 
 import type { JsonValue } from './contract.ts';
+import type { GuestNotifyRequest, GuestNotifyResult } from './notify.ts';
 import type { GuestTone } from './manifest.ts';
+import type {
+  GuestOpenCodePluginOptionsSetOptions,
+  GuestOpenCodePluginOptionsSnapshot,
+  GuestOpenCodePluginOptionsUpdate,
+  OpenCodePluginOptionsObject,
+} from './opencode-plugin.ts';
 
 /** Callback route of every service call. */
 export const SERVICE_HOST_PATH = '/service/call';
 /** Environment variable with the callback listener's address. */
 export const OPENCHAMBER_HOST_CALLBACK_URL_ENV = 'OPENCHAMBER_HOST_CALLBACK_URL';
+export const OPENCHAMBER_LOCALE_ENV = 'OPENCHAMBER_LOCALE';
+export const OPENCHAMBER_LOCALE_HEADER = 'x-openchamber-locale';
+const OPENCHAMBER_LOCALE_MAX = 32;
+const isLanguageTag = (value: string) => {
+  try {
+    return Intl.getCanonicalLocales(value).length === 1;
+  } catch {
+    return false;
+  }
+};
+
+export const isOpenChamberLocale = (value: unknown): value is string => (
+  String(value) === value && value.length <= OPENCHAMBER_LOCALE_MAX && isLanguageTag(value)
+);
 
 /** Characters of a prompt a service sends. */
 export const SERVICE_PROMPT_MAX = 64_000;
@@ -189,6 +210,17 @@ export type ServiceTelegramAttention = { kind: 'form' | 'permission' | 'page'; i
 export type ServiceTelegramAttentionSend = {
   sessionId: string; directory: string; spaceId?: string; kind: 'form' | 'permission' | 'page'; id: string;
 };
+export type ServiceProviderAccount = { id: string; label: string; plan: string | null; active: boolean };
+export type ServiceProviderAccounts = { id: string; name: string; accounts: ServiceProviderAccount[] };
+export type ServiceProviderAccountActivation = {
+  providerId: string;
+  accountId: string;
+  expectedActiveAccountId?: string | undefined;
+};
+export type ServiceProviderAccountActivationResult = {
+  status: 'activated' | 'stale';
+  provider: ServiceProviderAccounts;
+};
 
 export type ServiceHostCalls = {
   'sessions.start': { input: ServiceSessionStart; result: ServiceSessionStarted };
@@ -207,8 +239,14 @@ export type ServiceHostCalls = {
   'instructions.set': { input: { directory: string | null; text: string }; result: { saved: true } };
   'panels.emit': { input: { topic: string; data?: JsonValue }; result: { delivered: true } };
   'settings.read': { input: Record<string, never>; result: { settings: Record<string, string> } };
+  'locale.read': { input: Record<string, never>; result: { locale: string } };
+  'opencodePlugin.getOptions': { input: Record<string, never>; result: GuestOpenCodePluginOptionsSnapshot };
+  'opencodePlugin.setOptions': { input: GuestOpenCodePluginOptionsUpdate; result: GuestOpenCodePluginOptionsSnapshot };
   'status.set': { input: { needsConfiguration: string | null }; result: { saved: true } };
   'marks.set': { input: { target: ServiceMarkTarget; mark: ServiceMark | null }; result: { saved: true } };
+  'notifications.send': { input: GuestNotifyRequest; result: GuestNotifyResult };
+  'providerAccounts.list': { input: Record<string, never>; result: { providers: ServiceProviderAccounts[] } };
+  'providerAccounts.activate': { input: ServiceProviderAccountActivation; result: ServiceProviderAccountActivationResult };
 };
 
 export type ServiceHostMethod = keyof ServiceHostCalls;
@@ -217,7 +255,10 @@ export const SERVICE_HOST_METHODS = [
   'sessions.start', 'sessions.send', 'sessions.retry', 'sessions.status', 'sessions.lastReply',
   'sessions.stop', 'sessions.answerPermission', 'sessions.answerForm', 'sessions.completion',
   'telegram.subscriptions', 'telegram.deliver', 'telegram.attention', 'telegram.deliverAttention',
-  'instructions.set', 'panels.emit', 'settings.read', 'status.set', 'marks.set',
+  'instructions.set', 'panels.emit', 'settings.read', 'locale.read',
+  'opencodePlugin.getOptions', 'opencodePlugin.setOptions',
+  'status.set', 'marks.set', 'notifications.send',
+  'providerAccounts.list', 'providerAccounts.activate',
 ] as const satisfies readonly ServiceHostMethod[];
 
 /** A refused call: `code` says why, `message` what to do about it. */
@@ -272,6 +313,14 @@ export type ServiceHost = {
   emit: (topic: string, data?: JsonValue) => Promise<{ delivered: true }>;
   /** The fields of `contributes.integration.settings`, the `secret` ones included. */
   readSettings: () => Promise<Record<string, string>>;
+  readLocale?: () => Promise<string>;
+  opencodePlugin?: {
+    getOptions: () => Promise<GuestOpenCodePluginOptionsSnapshot>;
+    setOptions: (
+      options: OpenCodePluginOptionsObject,
+      update?: GuestOpenCodePluginOptionsSetOptions,
+    ) => Promise<GuestOpenCodePluginOptionsSnapshot>;
+  };
   /** Shows `message` on the extension's card until cleared with `null`. */
   needsConfiguration: (message: string | null) => Promise<{ saved: true }>;
   /**
@@ -280,6 +329,11 @@ export type ServiceHost = {
    * service process ends. Needs `contributes.marks`.
    */
   setMark: (target: ServiceMarkTarget, mark: ServiceMark | null) => Promise<{ saved: true }>;
+  notify: (input: GuestNotifyRequest) => Promise<GuestNotifyResult>;
+  providerAccounts: {
+    list: () => Promise<ServiceProviderAccounts[]>;
+    activate: (input: ServiceProviderAccountActivation) => Promise<ServiceProviderAccountActivationResult>;
+  };
 };
 
 /**
@@ -331,7 +385,22 @@ export const createServiceHost = ({ env }: { env: ServiceHostEnv }): ServiceHost
     setInstructions: (directory, text) => call('instructions.set', { directory, text }),
     emit: (topic, data) => call('panels.emit', { topic, data }),
     readSettings: () => call('settings.read', {}).then(({ settings }) => settings),
+    readLocale: () => call('locale.read', {}).then(({ locale }) => locale),
+    opencodePlugin: {
+      getOptions: () => call('opencodePlugin.getOptions', {}),
+      setOptions: (options, update) => {
+        const input: GuestOpenCodePluginOptionsUpdate = { options };
+        if (update?.unset !== undefined) input.unset = update.unset;
+        if (update?.replace !== undefined) input.replace = update.replace;
+        return call('opencodePlugin.setOptions', input);
+      },
+    },
     needsConfiguration: (message) => call('status.set', { needsConfiguration: message }),
     setMark: (target, mark) => call('marks.set', { target, mark }),
+    notify: (input) => call('notifications.send', input),
+    providerAccounts: {
+      list: () => call('providerAccounts.list', {}).then(({ providers }) => providers),
+      activate: (input) => call('providerAccounts.activate', input),
+    },
   };
 };

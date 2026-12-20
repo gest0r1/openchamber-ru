@@ -1,5 +1,6 @@
 import { EditorView } from '@codemirror/view';
 import { focusChatInput } from '@/components/chat/composer/editor/dom';
+import { sendToOwnerComposer } from '@/lib/contextWindow/ownerComposer';
 import {
   formatCodeSelectionMarkdown,
   rangeToMarkdown,
@@ -66,6 +67,23 @@ export const dismissActiveSelectionToolbar = (): boolean => {
   releaseSelectionToolbar(registration);
   registration.dismiss();
   return true;
+};
+
+type TerminalSelectionForChat = (target: EventTarget | null) => (() => void) | null;
+
+const terminalSelectionsForChat = new Set<TerminalSelectionForChat>();
+
+export const registerTerminalSelectionForChat = (readAttachment: TerminalSelectionForChat): (() => void) => {
+  terminalSelectionsForChat.add(readAttachment);
+  return () => { terminalSelectionsForChat.delete(readAttachment); };
+};
+
+export const readTerminalSelectionAttachment: TerminalSelectionForChat = (target) => {
+  for (const readAttachment of terminalSelectionsForChat) {
+    const attach = readAttachment(target);
+    if (attach) return attach;
+  }
+  return null;
 };
 
 const isInsideChatComposer = (node: Node | null): boolean => {
@@ -201,7 +219,7 @@ export const addSelectionToChat = (options?: { focusWhenEmpty?: boolean }): bool
 
   useUIStore.getState().setSessionSwitcherOpen(false);
 
-  if (markdown) {
+  if (markdown && !sendToOwnerComposer({ kind: 'text', text: markdown })) {
     useInputStore.getState().setPendingInputText(markdown, 'append');
   }
 

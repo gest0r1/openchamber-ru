@@ -9,7 +9,7 @@ export const SIDEBAR_SECTION_STATES = ['running', 'needs-answer', 'unread', 'fai
 export type SidebarSectionState = typeof SIDEBAR_SECTION_STATES[number];
 export const SIDEBAR_SECTION_WORK_STATES = ['in-work', 'done'] as const;
 export type SidebarSectionWorkState = typeof SIDEBAR_SECTION_WORK_STATES[number];
-export const SIDEBAR_SECTION_KINDS = ['session', 'worktree', 'space', 'run', 'scheduled'] as const;
+export const SIDEBAR_SECTION_KINDS = ['session', 'lead', 'worktree', 'space', 'run', 'scheduled'] as const;
 export type SidebarSectionKind = typeof SIDEBAR_SECTION_KINDS[number];
 export const SIDEBAR_SECTION_LINKS = ['pr', 'issue', 'tracker', 'plan', 'goal'] as const;
 export type SidebarSectionLink = typeof SIDEBAR_SECTION_LINKS[number];
@@ -19,6 +19,7 @@ export type SidebarSectionActivity = typeof SIDEBAR_SECTION_ACTIVITY[number];
 export const DEFAULT_PIN_LIST = 'pinned';
 
 export type SidebarSectionFilter = {
+  exclude?: SidebarSectionFilterValues;
   states: readonly SidebarSectionState[];
   work: readonly SidebarSectionWorkState[];
   pins: readonly string[];
@@ -98,12 +99,14 @@ const filterSchema = z.object({
   )).catch([]),
 }).partial();
 
+const filterWithExclusionSchema = filterSchema.extend({ exclude: filterSchema.optional().catch(undefined) });
+
 const customSchema = z.object({
   kind: z.literal('custom'),
   id: idSchema,
   name: nameSchema,
   grouping: z.enum(['time', 'project']).catch('time'),
-  filter: filterSchema.catch({}),
+  filter: filterWithExclusionSchema.catch({}),
   claims: z.boolean().catch(false),
   hideWhenEmpty: z.boolean().catch(true),
 });
@@ -146,7 +149,7 @@ export const sidebarSectionsSchema = z.array(z.unknown()).transform((stored): Si
     seen.add(custom.data.id);
     entries.push({
       ...custom.data,
-      filter: toFilter(custom.data.filter, custom.data.grouping),
+      filter: withExclusion(toFilter(custom.data.filter, custom.data.grouping), custom.data.filter, custom.data.grouping),
       claims: custom.data.grouping === 'project' ? true : custom.data.claims,
     });
   }
@@ -174,6 +177,8 @@ export const sidebarPinListsSchema = z.array(z.unknown()).transform((stored): Si
 
 export const hiddenSidebarSectionsSchema = ids;
 
+export const sidebarPageIdsSchema = idList(z.string().trim().min(1).max(128));
+
 export const createSidebarSectionId = (): string => (
   `s${Date.now().toString(36)}${Math.floor(Math.random() * 0x100000).toString(36)}`
 );
@@ -188,20 +193,23 @@ export const hasSidebarSectionConditions = (filter: SidebarSectionFilter): boole
   || filter.folders.length > 0
   || filter.activity !== 'any'
   || filter.text.length > 0
+  || (filter.exclude !== undefined && hasSidebarSectionConditions(filter.exclude))
 );
 
-export const sidebarSectionReadsPlans = (filter: SidebarSectionFilter): boolean => filter.links.includes('plan');
+export const sidebarSectionReadsPlans = (filter: SidebarSectionFilter): boolean => filter.links.includes('plan') || filter.exclude?.links.includes('plan') === true;
 
 export const sidebarSectionReadsLiveState = (filter: SidebarSectionFilter): boolean => (
   filter.states.some((state) => state !== 'looks-done')
+  || filter.exclude?.states.some((state) => state !== 'looks-done') === true
 );
 
 export type SidebarWorkFacts = {
-  kind: Exclude<SidebarSectionKind, 'scheduled'>;
+  kind: Exclude<SidebarSectionKind, 'scheduled' | 'lead'>;
+  lead: boolean;
   scheduled: boolean;
   projectId: string | null;
   folderId: string | null;
-  pin: string | null;
+  pins: readonly string[];
   inWork: boolean;
   done: boolean;
   running: boolean;
@@ -213,6 +221,7 @@ export type SidebarWorkFacts = {
   hasIssue: boolean;
   hasTrackerItem: boolean;
   hasPlan: boolean;
+  planKnown: boolean;
   hasGoal: boolean;
   lastActivityAt: number;
   texts: readonly string[];
@@ -257,11 +266,18 @@ const matchesLink = (link: SidebarSectionLink, facts: SidebarWorkFacts): boolean
   }
 };
 
+const matchesKind = (kind: SidebarSectionKind, facts: SidebarWorkFacts): boolean => {
+  if (kind === 'scheduled') return facts.scheduled;
+  if (kind === 'lead') return facts.lead;
+  return kind === facts.kind;
+};
+
 export const matchesSidebarSectionFilter = (filter: SidebarSectionFilter, facts: SidebarWorkFacts, now: number): boolean => {
+  if (filter.exclude && matchesSidebarSectionExclusion(filter.exclude, facts, now)) return false;
   if (filter.states.length > 0 && !filter.states.some((state) => matchesState(state, facts))) return false;
   if (filter.work.length > 0 && !filter.work.some((state) => (state === 'in-work' ? facts.inWork : facts.done))) return false;
-  if (filter.pins.length > 0 && (facts.pin === null || !filter.pins.includes(facts.pin))) return false;
-  if (filter.kinds.length > 0 && !filter.kinds.some((kind) => (kind === 'scheduled' ? facts.scheduled : kind === facts.kind))) return false;
+  if (filter.pins.length > 0 && !facts.pins.some((pin) => filter.pins.includes(pin))) return false;
+  if (filter.kinds.length > 0 && !filter.kinds.some((kind) => matchesKind(kind, facts))) return false;
   if (filter.links.length > 0 && !filter.links.some((link) => matchesLink(link, facts))) return false;
   if (filter.projectIds.length > 0 && (facts.projectId === null || !filter.projectIds.includes(facts.projectId))) return false;
   if (filter.folders.length > 0 && (facts.folderId === null || !filter.folders.includes(facts.folderId))) return false;
@@ -286,4 +302,34 @@ export const createSidebarSectionFromTemplate = (template: SidebarSectionTemplat
     case 'projects': return { ...base, grouping: 'project', claims: true, hideWhenEmpty: false };
     case 'blank': return base;
   }
+};
+
+export const ATTENTION_FOCUS_SECTION_ID = 'focus-attention';
+
+export const attentionFocusSection = (name: string): CustomSidebarSection => ({
+  ...createSidebarSectionFromTemplate('waiting', name), id: ATTENTION_FOCUS_SECTION_ID, hideWhenEmpty: false,
+});
+
+export type SidebarSectionFilterValues = Omit<SidebarSectionFilter, 'exclude'>;
+
+const withExclusion = (filter: SidebarSectionFilter, raw: z.infer<typeof filterWithExclusionSchema>, grouping: 'time' | 'project'): SidebarSectionFilter => (
+  grouping === 'time' && raw.exclude ? { ...filter, exclude: toFilter(raw.exclude, 'time') } : filter
+);
+
+export const sidebarSectionReadsActivity = (filter: SidebarSectionFilter): boolean => (
+  filter.activity !== 'any' || (filter.exclude !== undefined && filter.exclude.activity !== 'any')
+);
+
+const matchesSidebarSectionExclusion = (excluded: SidebarSectionFilterValues, facts: SidebarWorkFacts, now: number): boolean => {
+  if (excluded.links.includes('plan') && !facts.planKnown) return true;
+  if (excluded.states.some((state) => matchesState(state, facts))) return true;
+  if (excluded.work.some((state) => (state === 'in-work' ? facts.inWork : facts.done))) return true;
+  if (facts.pins.some((pin) => excluded.pins.includes(pin))) return true;
+  if (excluded.kinds.some((kind) => matchesKind(kind, facts))) return true;
+  if (excluded.links.some((link) => matchesLink(link, facts))) return true;
+  if (facts.projectId !== null && excluded.projectIds.includes(facts.projectId)) return true;
+  if (facts.folderId !== null && excluded.folders.includes(facts.folderId)) return true;
+  if (excluded.text.some((phrase) => matchesRankQuery(facts.texts, phrase, SIDEBAR_SEARCH))) return true;
+  if (excluded.activity !== 'any' && matchesActivity(excluded.activity, facts.lastActivityAt, now)) return true;
+  return false;
 };

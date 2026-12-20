@@ -1,6 +1,13 @@
+import React from 'react';
+import { removeSidebarSectionCondition } from './sectionExclusionActions';
 import { create } from 'zustand';
+import { useShallow } from 'zustand/react/shallow';
 import { updateDesktopSettings } from '@/lib/persistence';
+import { useI18n } from '@/lib/i18n';
+import { subscribeRuntimeEndpointChanged } from '@/lib/runtime-switch';
+import { useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
 import {
+  attentionFocusSection,
   createSidebarSectionId,
   EMPTY_SIDEBAR_SECTION_FILTER,
   SIDEBAR_PIN_LISTS_MAX,
@@ -10,32 +17,54 @@ import {
   type SidebarSectionEntry,
 } from '@/lib/sidebarSections';
 import { useSessionDisplayStore } from '@/stores/useSessionDisplayStore';
+import { nextSidebarPageOrder } from '../pages/sidebarPageOrder';
 
 type PinListRequest = { pin: (listId: string) => void };
 type PinToRequest = { current: string | null; pin: (list: string | null) => void; unpin: () => void };
 
 type SidebarSectionsUiState = {
   managerOpen: boolean;
+  pagesListOpen: boolean;
   draft: CustomSidebarSection | null;
   draftIsNew: boolean;
   draftMatchCount: number | null;
   pinListRequest: PinListRequest | null;
   pinToRequest: PinToRequest | null;
+  focus: { filter: 'attention' } | null;
 };
 
 export const useSidebarSectionsUiStore = create<SidebarSectionsUiState>(() => ({
   managerOpen: false,
+  pagesListOpen: false,
   draft: null,
   draftIsNew: false,
   draftMatchCount: null,
   pinListRequest: null,
   pinToRequest: null,
+  focus: null,
 }));
 
+export const useSidebarSectionsView = () => {
+  const { t } = useI18n();
+  const { draft, draftIsNew, focus } = useSidebarSectionsUiStore(useShallow((state) => ({ draft: state.draft, draftIsNew: state.draftIsNew, focus: state.focus })));
+  const focusPending = useGlobalSessionsStore((state): 'loading' | 'failed' | undefined => (state.hasLoaded ? undefined : state.status === 'error' ? 'failed' : 'loading'));
+  const focusSection = React.useMemo(() => (focus ? attentionFocusSection(t('sessions.sidebar.sections.template.waiting')) : null), [focus, t]);
+  return { draft, draftIsNew, focus: focusSection, focusPending };
+};
+
 export const openSectionsManager = (): void => useSidebarSectionsUiStore.setState({ managerOpen: true });
-export const closeSectionsManager = (): void => useSidebarSectionsUiStore.setState({ managerOpen: false, draft: null, draftIsNew: false, draftMatchCount: null });
-export const editSection = (section: CustomSidebarSection, isNew: boolean): void => useSidebarSectionsUiStore.setState({ managerOpen: true, draft: section, draftIsNew: isNew });
+export const closeSectionsManager = (): void => useSidebarSectionsUiStore.setState({ managerOpen: false, pagesListOpen: false, draft: null, draftIsNew: false, draftMatchCount: null });
+export const openSidebarPagesList = (): void => useSidebarSectionsUiStore.setState({ pagesListOpen: true });
+export const closeSidebarPagesList = (): void => useSidebarSectionsUiStore.setState({ pagesListOpen: false });
+export const editSection = (section: CustomSidebarSection, isNew: boolean): void => useSidebarSectionsUiStore.setState({ managerOpen: true, pagesListOpen: false, draft: section, draftIsNew: isNew });
 export const updateSectionDraft = (draft: CustomSidebarSection): void => useSidebarSectionsUiStore.setState({ draft });
+export const focusSidebarSection = (filter: 'attention'): void => useSidebarSectionsUiStore.setState({ focus: { filter } });
+export const clearSidebarFocus = (): void => {
+  if (useSidebarSectionsUiStore.getState().focus) useSidebarSectionsUiStore.setState({ focus: null });
+};
+subscribeRuntimeEndpointChanged(({ runtimeKey, previousRuntimeKey }) => {
+  if (runtimeKey !== previousRuntimeKey) clearSidebarFocus();
+});
 export const discardSectionDraft = (): void => useSidebarSectionsUiStore.setState({ draft: null, draftIsNew: false, draftMatchCount: null });
 
 export const requestNewPinList = (pin: (listId: string) => void): void => useSidebarSectionsUiStore.setState({ pinListRequest: { pin } });
@@ -60,6 +89,19 @@ export const setSidebarSectionHidden = (id: string, hidden: boolean): void => {
   const next = hidden ? [...store.hiddenSections, id] : store.hiddenSections.filter((entry) => entry !== id);
   store.setHiddenSections(next);
   void updateDesktopSettings({ sidebarHiddenSections: useSessionDisplayStore.getState().hiddenSections });
+};
+
+export const saveSidebarPageOrder = (arranged: readonly string[]): void => {
+  const store = useSessionDisplayStore.getState();
+  store.setPageOrder(nextSidebarPageOrder(arranged, store.pageOrder));
+  void updateDesktopSettings({ sidebarPageOrder: useSessionDisplayStore.getState().pageOrder });
+};
+
+export const setSidebarPageHidden = (id: string, hidden: boolean): void => {
+  const store = useSessionDisplayStore.getState();
+  const next = hidden ? [...store.hiddenPages, id] : store.hiddenPages.filter((entry) => entry !== id);
+  store.setHiddenPages(next);
+  void updateDesktopSettings({ sidebarHiddenPages: useSessionDisplayStore.getState().hiddenPages });
 };
 
 export const canAddSidebarSection = (sections: readonly SidebarSectionEntry[]): boolean => (
@@ -90,9 +132,7 @@ export const removeFolderFromSections = (id: string): void => stopAskingFor('fol
 const stopAskingFor = (category: 'pins' | 'folders', id: string): void => {
   const current = useSessionDisplayStore.getState().sections;
   const sections = current.flatMap((entry): SidebarSectionEntry[] => {
-    if (entry.kind !== 'custom' || !entry.filter[category].includes(id)) return [entry];
-    const values = entry.filter[category].filter((value) => value !== id);
-    return values.length === 0 ? [] : [{ ...entry, filter: { ...entry.filter, [category]: values } }];
+    return removeSidebarSectionCondition(entry, category, id);
   });
   if (sections.length !== current.length || sections.some((entry, index) => entry !== current[index])) saveSidebarSections(sections);
 };

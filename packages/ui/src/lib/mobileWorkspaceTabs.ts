@@ -1,19 +1,18 @@
-import { isCapacitorApp } from '@/lib/platform';
+import { createContext } from 'react';
 import { isPluginContextPanelMode, type PluginContextPanelMode } from '@/lib/surfaces/modes';
 
 const ALL_BUILT_IN_MOBILE_WORKSPACE_TABS = ['status', 'changes', 'files', 'terminal', 'preview', 'notes'] as const;
 
 export type BuiltInMobileWorkspaceTab = (typeof ALL_BUILT_IN_MOBILE_WORKSPACE_TABS)[number];
 
-const builtInMobileWorkspaceTabs = (): readonly BuiltInMobileWorkspaceTab[] => (
-  isCapacitorApp() ? ALL_BUILT_IN_MOBILE_WORKSPACE_TABS : ALL_BUILT_IN_MOBILE_WORKSPACE_TABS.filter((id) => id !== 'preview')
-);
-export type MobileWorkspaceTab = OrderedMobileWorkspaceTab | 'pages';
+export type MobileWorkspaceTab = OrderedMobileWorkspaceTab | 'pages' | 'workflows' | 'lead';
+
+export const MobileWorkspaceContext = createContext<MobileWorkspaceTab | null | undefined>(undefined);
 
 type OrderedMobileWorkspaceTab = BuiltInMobileWorkspaceTab | PluginContextPanelMode;
 
 const isBuiltInMobileWorkspaceTab = (id: string): id is BuiltInMobileWorkspaceTab =>
-  (builtInMobileWorkspaceTabs() as readonly string[]).includes(id);
+  (ALL_BUILT_IN_MOBILE_WORKSPACE_TABS as readonly string[]).includes(id);
 
 const NO_EXTENSION_TABS: readonly PluginContextPanelMode[] = [];
 
@@ -24,7 +23,7 @@ export const orderMobileWorkspaceTabs = (
   const known = (id: string): id is OrderedMobileWorkspaceTab => isBuiltInMobileWorkspaceTab(id)
     || (isPluginContextPanelMode(id) && extensions.includes(id));
   const ordered = order.filter(known).filter((id, index, all) => all.indexOf(id) === index);
-  const builtIns = builtInMobileWorkspaceTabs();
+  const builtIns = ALL_BUILT_IN_MOBILE_WORKSPACE_TABS;
   builtIns.forEach((id, index) => {
     if (ordered.includes(id)) return;
     const followers = builtIns.slice(index + 1)
@@ -73,9 +72,21 @@ export const stripMobileWorkspaceTabs = (
   return orderMobileWorkspaceTabs(order, extensions).filter((id) => id === active || shown.includes(id));
 };
 
+export const withWorkflowsTab = (tabs: readonly MobileWorkspaceTab[]): MobileWorkspaceTab[] => {
+  const next: MobileWorkspaceTab[] = tabs.filter((id) => id !== 'workflows');
+  next.splice(Math.max(next.indexOf('pages'), next.indexOf('status')) + 1, 0, 'workflows');
+  return next;
+};
+
 export const withReceivedPagesTab = (tabs: readonly MobileWorkspaceTab[]): MobileWorkspaceTab[] => {
   const next: MobileWorkspaceTab[] = tabs.filter((id) => id !== 'pages');
   next.splice(next.indexOf('status') + 1, 0, 'pages');
+  return next;
+};
+
+export const withLeadTab = (tabs: readonly MobileWorkspaceTab[]): MobileWorkspaceTab[] => {
+  const next: MobileWorkspaceTab[] = tabs.filter((id) => id !== 'lead');
+  next.splice(Math.max(next.indexOf('status'), next.indexOf('pages'), next.indexOf('workflows')) + 1, 0, 'lead');
   return next;
 };
 
@@ -83,7 +94,7 @@ export type MobileWorkspaceRequest =
   | { tab: Exclude<MobileWorkspaceTab, 'changes'> }
   | { tab: 'changes'; commit?: { directory: string } };
 
-type MobileWorkspaceOpener = (request: MobileWorkspaceRequest) => void;
+type MobileWorkspaceOpener = (request: MobileWorkspaceRequest, revalidate?: () => Promise<void>) => void | Promise<boolean>;
 
 let workspaceOpener: MobileWorkspaceOpener | null = null;
 
@@ -96,6 +107,10 @@ export const connectMobileWorkspaceOpener = (opener: MobileWorkspaceOpener): (()
 
 export const openMobileWorkspace = (request: MobileWorkspaceRequest): boolean => {
   if (!workspaceOpener) return false;
-  workspaceOpener(request);
+  void workspaceOpener(request);
   return true;
 };
+
+export const openMobileWorkspaceAfterLeave = (request: MobileWorkspaceRequest, revalidate?: () => Promise<void>): Promise<boolean> | null => (
+  workspaceOpener ? workspaceOpener(request, revalidate) ?? Promise.resolve(true) : null
+);

@@ -396,6 +396,12 @@ const SHORTCUT_GROUPS = {
       settingsLabelKey: 'settings.openchamber.keyboardShortcuts.action.diff_previous_file.label',
     },
     {
+      id: 'diff_review_next_file',
+      defaultBinding: 'alt+shift+arrowdown',
+      customizable: true,
+      settingsLabelKey: 'settings.openchamber.keyboardShortcuts.action.diff_review_next_file.label',
+    },
+    {
       id: 'previous_project',
       defaultBinding: 'ctrl+alt+arrowup',
       nativeMenu: 'non-mac',
@@ -429,6 +435,12 @@ const SHORTCUT_GROUPS = {
       customizable: true,
       settingsLabelKey:
         'settings.openchamber.keyboardShortcuts.action.open_command_palette.label',
+    },
+    {
+      id: 'find_in_files',
+      defaultBinding: 'mod+k f',
+      customizable: true,
+      settingsLabelKey: 'settings.openchamber.keyboardShortcuts.action.find_in_files.label',
     },
     {
       id: 'open_settings',
@@ -537,6 +549,12 @@ const SHORTCUT_GROUPS = {
       defaultBinding: UNASSIGNED_SHORTCUT,
       customizable: true,
       settingsLabelKey: 'settings.openchamber.keyboardShortcuts.action.toggle_work_current_session.label',
+    },
+    {
+      id: 'toggle_session_goal',
+      defaultBinding: UNASSIGNED_SHORTCUT,
+      customizable: true,
+      settingsLabelKey: 'settings.openchamber.keyboardShortcuts.action.toggle_session_goal.label',
     },
     {
       id: 'open_multi_run',

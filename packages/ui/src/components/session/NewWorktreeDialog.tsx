@@ -13,6 +13,7 @@ import { GuestAttachDialog } from '@/components/layout/GuestAttachDialog';
 import { GuestIcon } from '@/components/layout/GuestRailIcon';
 import { useGuestAttachItems } from '@/hooks/useGuestSurfaces';
 import { guestWorktreeBranch } from '@/lib/guests/start-session';
+import { LinkedItemOpenControl } from './LinkedItemOpenControl';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { toast } from '@/components/ui';
@@ -377,8 +378,8 @@ export function NewWorktreeDialog({
     void resolveComposerReferences([item.selection], {
       sourceControl,
       context: item.kind === 'pr' ? item.context : (repositoryContext && repositoryContext !== 'missing' ? repositoryContext : null),
-      readTrackerDetail: (provider, itemId) => (trackers
-        ? readTrackerItemDetail(trackers, provider, itemId)
+      readTrackerDetail: (provider, itemId, instance) => (trackers
+        ? readTrackerItemDetail(trackers, provider, itemId, instance)
         : Promise.reject(new Error('Trackers are not available here'))),
       trackerName: (provider) => readTrackerDescriptor(provider).name,
     }).then(({ references, failures }) => {
@@ -529,7 +530,7 @@ export function NewWorktreeDialog({
       const failure = (message: string): ReferencePickerConfirmFailure => ({ failedKeys: [referencePickerItemKey(choice)], message });
       try {
         const result = await validateWorktreeCreate(projectRef, { mode: 'new', branchName: branch, worktreeName: branch });
-        if (result.errors.some((entry) => entry.code === 'branch_in_use')) {
+        if (result.errors.some((entry) => entry.code === 'branch_in_use' && !entry.setupFailed)) {
           return failure(t('session.githubIntegration.validation.branchAlreadyCheckedOut'));
         }
       } catch {
@@ -649,15 +650,7 @@ export function NewWorktreeDialog({
       {linkedView.icon}
       <span className="shrink-0 typography-micro text-muted-foreground">{linkedView.id}</span>
       <span className="min-w-0 flex-1 truncate typography-ui-label text-foreground">{linkedView.title}</span>
-      <a
-        href={linkedView.url}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="shrink-0 text-muted-foreground hover:text-foreground"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <Icon name="external-link" className="h-3.5 w-3.5" />
-      </a>
+      <LinkedItemOpenControl url={linkedView.url} />
       <button
         type="button"
         onClick={handleClearLinkedItem}

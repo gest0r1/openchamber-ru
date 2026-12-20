@@ -70,6 +70,15 @@ describe('opencode plugins data layer', () => {
     expect(() => plugins.parsePluginRaw(123)).toThrow('Plugin spec');
   });
 
+  test('paired rename checks options on the entry actually being written', () => {
+    const file = path.join(projectDir, 'opencode.json');
+    const config = { plugins: [{ package: 'fixture-plugin', options: { key: 'fixture-only' } }, 'fixture-plugin'] };
+    writeJson(file, config);
+    const entry = plugins.listPluginEntries(projectDir).find((item) => item.spec === 'fixture-plugin');
+    expect(() => plugins.updatePluginEntry(entry.id, { spec: 'other-plugin' }, projectDir, true)).toThrow('stores its options');
+    expect(readJson(file)).toEqual(config);
+  });
+
   test('serializes plugin entries in v2 shape, never a tuple', () => {
     expect(plugins.serializePluginEntry({ spec: 'foo' })).toBe('foo');
     expect(plugins.serializePluginEntry({ spec: 'foo', options: undefined })).toBe('foo');
@@ -295,6 +304,19 @@ describe('opencode plugins data layer', () => {
     expect(fs.readFileSync(jsoncPath, 'utf8')).toContain('// mine');
     expect(plugins.listPluginEntries(projectDir)[0]).toMatchObject({ spec: 'alpha@latest', options: { a: 1 }, sourcePath: jsoncPath });
     expect(readJson(jsonPath)).toEqual({ $schema: 'https://opencode.ai/config.json' });
+
+    // A global entry joins the list in opencode.jsonc, the file the user keeps plugins in.
+    const pluginDir = fs.mkdtempSync(path.join(rootDir, 'plugin-'));
+    expect(plugins.addGlobalPluginEntry(pluginDir)).toEqual({ path: jsoncPath, added: true });
+    expect(fs.readFileSync(jsoncPath, 'utf8')).toContain(pluginDir);
+    expect(readJson(jsonPath)).toEqual({ $schema: 'https://opencode.ai/config.json' });
+    expect(plugins.readGlobalPluginEntries().path).toBe(jsoncPath);
+    expect(plugins.removeGlobalPluginEntry(pluginDir)).toEqual({ path: jsoncPath, removed: true });
+
+    // A broken opencode.json is refused, never routed around into the jsonc.
+    fs.writeFileSync(jsonPath, '{ "plugins": [', 'utf8');
+    expect(thrownBy(() => plugins.addGlobalPluginEntry(pluginDir)).code).toBe('CONFIG_INVALID');
+    expect(fs.readFileSync(jsoncPath, 'utf8')).not.toContain(pluginDir);
   });
 
   test('lists entries from every folder config OpenCode finds above the project', () => {

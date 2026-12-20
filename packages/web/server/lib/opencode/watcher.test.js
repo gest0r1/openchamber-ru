@@ -13,6 +13,7 @@ function createSseResponse({ blocks = [], signal, holdOpen = false }) {
     body: {
       getReader() {
         return {
+          async cancel() {},
           async read() {
             if (index < blocks.length) {
               return { value: encoder.encode(blocks[index++]), done: false };
@@ -345,7 +346,7 @@ describe('createOpenCodeWatcherRuntime', () => {
     for (const subscriber of statuses) subscriber({ type: 'error', error: new Error('reset') });
     watcher.stop();
 
-    expect(onWirePayload).toHaveBeenCalledWith(messageWrite, { spaceId: null });
+    expect(onWirePayload).toHaveBeenCalledWith(messageWrite, { spaceId: null, nodeId: null });
     expect(onPayload).not.toHaveBeenCalled();
     expect(onDisconnect).toHaveBeenCalledTimes(2);
   });

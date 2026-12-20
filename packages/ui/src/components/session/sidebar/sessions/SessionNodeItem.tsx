@@ -10,7 +10,7 @@ import { useI18n } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { isVSCodeRuntime } from '@/lib/desktop';
 import { isSessionPinned } from '@/lib/sessionPins';
-import { isLeadSession } from '@/lib/sessionLead';
+import { getLeadAvatar } from '@/lib/sessionLead';
 import { getSessionGoal } from '@/lib/sessionGoalMetadata';
 import { getCurrentSessionAssist } from '@/lib/sessionAssistMetadata';
 import { openGuestSurface } from '@/lib/guests/open-surface';
@@ -20,7 +20,10 @@ import { pluginModeFromId } from '@/lib/surfaces/modes';
 import { resolveEffectiveDirectory } from '@/hooks/useEffectiveDirectory';
 import { getSessionActivityTime } from '@/sync/session-ordering';
 import { streamPerfCount } from '@/stores/utils/streamDebug';
+import { useSessionDisplayStore } from '@/stores/useSessionDisplayStore';
 import { useUIStore } from '@/stores/useUIStore';
+import { findBlockingRequestTarget, openBlockingRequestTarget } from '@/sync/sync-context';
+import type { BlockingRequestKind } from '@/sync/session-request-hooks';
 import { DraggableSessionRow } from '../folders/sessionFolderDnd';
 import { listedChildren } from '../listedChildren';
 import { isPinnedZoneRowKey, sessionExpansionKey } from '../sessionSidebarRowModel';
@@ -32,11 +35,14 @@ import { SessionRowActions } from './SessionRowActions';
 import { SessionRowPrBadge } from './SessionRowPrBadge';
 import { SessionRowRename } from './SessionRowRename';
 import { SessionRowTooltipBody } from './SessionRowTooltipBody';
-import { SessionTimelineRowBody } from './SessionTimelineRowBody';
+import { RowPlaceSlot, SessionTimelineRowBody } from './SessionTimelineRowBody';
+import { holdSessionRowPosition } from './holdSessionRowPosition';
+import { selectBlockingBadgeSessions } from './sessionNodeItemUtils';
 import { areSessionNodeItemPropsEqual } from './sessionNodeItemMemo';
 import type { SessionNodeItemProps } from './sessionNodeItemProps';
 import { resolveSessionRowActionLayout, resolveSessionRowLines } from './sessionRowLayout';
-import { DoneHintMark, PendingRequestBadges, PinnedMark, SessionActionSpinner, SessionGoalMark } from './sessionRowMarks';
+import { DoneHintMark, FolderGoneMark, HubOwnedMark, PendingRequestBadges, PinnedMark, SessionActionSpinner, SessionGoalMark } from './sessionRowMarks';
+import { operatorChildRemoteOwner } from '@/lib/sessionOperatorChild';
 import { sessionDetailedRowPaddingLeft, sessionTreeRowPaddingLeft } from './sessionTreeGeometry';
 import { useScrollDismissedTooltip } from './useScrollDismissedTooltip';
 import { useSessionRowContext } from './useSessionRowContext';
@@ -47,6 +53,8 @@ import { useSessionRowPlace } from './useSessionRowPlace';
 import { useSessionRowRename } from './useSessionRowRename';
 import { useSessionRowWork } from './useSessionRowWork';
 import { useLiveSessionNode } from './useLiveSessionNode';
+import { useShowsOpenHiddenSession } from './useShowsOpenHiddenSession';
+import { useRowPlaceMark } from './rowPlace';
 
 export type { SessionNodeItemProps } from './sessionNodeItemProps';
 
@@ -103,6 +111,7 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
   const {
     isCurrentSession,
     isActive,
+    chatCovered,
     sessionDirectory,
     sessionProjectId,
     projectRootDirectory,
@@ -114,7 +123,8 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
     timelineProject,
     tooltipProjectLabel,
     tooltipBranchLabel,
-    branchInSpace,
+    branchPlace,
+    machineName,
     refLines,
     branchPrIconColor,
     primaryRef,
@@ -129,7 +139,8 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
   const contextMenuInstanceKey = rowKey ? `session-context:${rowKey}` : null;
   const sessionGoal = getSessionGoal(session);
   const sessionTitle = session.title || t('sessions.sidebar.session.untitled');
-  const hasChildren = listedChildren(node).length > 0;
+  const showSubagentSessions = useSessionDisplayStore((state) => state.showSubagentSessions);
+  const hasChildren = listedChildren(node, showSubagentSessions).length > 0;
   const isPinnedSession = isSessionPinned(pinnedSessionIds, sessionDirectory, session.id);
   const expansionKey = legacyContextKey;
   const isExpanded = expandedParents.has(expansionKey);
@@ -138,6 +149,7 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
     isZombie,
     turnActivity,
     isStreaming,
+    isFailed,
     isAiRenaming,
     isSessionActionPending,
     hasPendingPermission,
@@ -147,8 +159,9 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
     showStatusMarker,
     showActivityDuration,
     waitingOnUser,
-  } = useSessionRowLiveState({ node, sessionDirectory, isExpanded, isActive, timelineBadgeSessionScopes });
-  const { canTrackWork, isInWork, showDoneHint, toggleWork } = useSessionRowWork({
+  } = useSessionRowLiveState({ node, sessionDirectory, isExpanded, showSubagentSessions, isActive, timelineBadgeSessionScopes });
+  const showsOpenHiddenSession = useShowsOpenHiddenSession(node, isExpanded, showSubagentSessions, chatCovered);
+  const { canTrackWork, pinBlocksWork, isInWork, showDoneHint, toggleWork } = useSessionRowWork({
     node,
     ownsWork,
     archivedBucket,
@@ -167,6 +180,7 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
     archivedBucket,
     isPinnedSession,
     canTrackWork,
+    pinBlocksWork,
     isInWork,
     toggleWork,
     projectId,
@@ -187,16 +201,6 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
     startSessionWorktreeMenuLoad,
   });
   const { isContextMenuOpen, isSessionMenuOpen } = menus;
-  const actionLayout = resolveSessionRowActionLayout({
-    isVSCode,
-    alwaysShowActions,
-    archivedBucket,
-    mobileVariant,
-    canTrackWork,
-    isTimelineRow,
-    isOneLineTimelineRow,
-    isSessionMenuOpen,
-  });
   const { formRef, renameInputRef } = useSessionRowRename({ isEditing, sessionRowKey, editTitle, handleSaveEdit });
   const interactions = useSessionRowInteractions({
     node,
@@ -212,6 +216,33 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
     handleSessionSelect,
   });
   const { isRowSelected, selectionModeEnabled } = interactions;
+  const pendingBadgeCount = (hasPendingPermission ? 1 : 0) + (hasPendingForm ? 1 : 0);
+  const badgesOpenRequests = !selectionModeEnabled;
+  const badgesAtRowEnd = badgesOpenRequests && !isTwoLineRow && pendingBadgeCount > 0;
+  const hoverRevealsActions = !alwaysShowActions || isVSCode;
+  const vscodeRoomBesideBadges = isVSCode && alwaysShowActions && badgesAtRowEnd;
+  const actionLayout = resolveSessionRowActionLayout({
+    isVSCode,
+    alwaysShowActions,
+    archivedBucket,
+    mobileVariant,
+    canTrackWork,
+    isTimelineRow,
+    isOneLineTimelineRow,
+    isSessionMenuOpen,
+    endBadgeCount: badgesAtRowEnd && hoverRevealsActions ? (pendingBadgeCount === 2 ? 2 : 1) : 0,
+  });
+  const openPendingRequest = (kind: BlockingRequestKind, badge: HTMLElement) => {
+    const badgeSessions = timelineBadgeSessionScopes
+      ? timelineBadgeSessionScopes.flatMap(({ directory, sessionIDs }) => sessionIDs.map((sessionID) => ({ sessionID, directory })))
+      : selectBlockingBadgeSessions(node, isExpanded, sessionDirectory, showSubagentSessions);
+    const target = findBlockingRequestTarget(badgeSessions, kind);
+    if (!target) return;
+    holdSessionRowPosition(badge);
+    openBlockingRequestTarget(target, handleSessionSelect);
+  };
+  const isHighlighted = isActive || showsOpenHiddenSession;
+  const placeMark = useRowPlaceMark(branchPlace, machineName);
   const sessionRecapEnabled = useUIStore((state) => state.sessionRecapEnabled);
 
   const sessionTimestamp = getSessionActivityTime(session) || Date.now();
@@ -226,12 +257,13 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
         depth={depth}
         isTwoLineRow={isTwoLineRow}
         isOneLineTimelineRow={isOneLineTimelineRow}
-        isActive={isActive}
+        isActive={isActive || showsOpenHiddenSession}
         repeat={repeat}
         timelineProject={timelineProject}
         tooltipProjectLabel={tooltipProjectLabel}
         tooltipBranchLabel={tooltipBranchLabel}
-        branchInSpace={branchInSpace}
+        branchPlace={branchPlace}
+        machineName={machineName}
         primaryRef={primaryRef}
         moreRefCount={moreRefCount}
         goal={goalMark}
@@ -248,21 +280,21 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
   const { alwaysActionPaddingClass, vscodeAlwaysActionPaddingClass, showQuickArchiveAction } = actionLayout;
   const liveStateMark = isSessionActionPending
     ? <SessionActionSpinner aiRenaming={isAiRenaming} />
-    : showStatusMarker && !waitingOnUser ? <SessionActivityIndicator state={turnActivity ?? 'unread'} tooltip /> : null;
+    : showStatusMarker && !waitingOnUser ? <SessionActivityIndicator state={turnActivity ?? (isFailed ? 'failed' : 'unread')} tooltip /> : null;
   const toggleSubsessions = () => toggleParent(expansionKey);
   const treeChevron = hasChildren && !isTwoLineRow
     ? <SessionTreeChevron expanded={isExpanded} onToggle={toggleSubsessions} />
     : null;
   const leadToggle = isTwoLineRow && hasChildren
-    ? <SessionLeadToggle expanded={isExpanded} alwaysShowActions={alwaysShowActions} onToggle={toggleSubsessions} />
+    ? <SessionLeadToggle expanded={isExpanded} onToggle={toggleSubsessions} />
     : null;
-  const leadIconClassName = alwaysShowActions ? 'opacity-0' : 'group-hover:opacity-0 group-has-[:focus-visible]:opacity-0';
-  const isLead = isLeadSession(session);
+  const leadAvatar = getLeadAvatar(session);
   const treeSlot = isTwoLineRow
     ? null
-    : isLead
-      ? <SessionLeadSlot chevron={treeChevron} alwaysShowActions={alwaysShowActions} />
-      : treeChevron ?? <span aria-hidden className="h-3.5 w-3.5 flex-shrink-0" />;
+    : leadAvatar
+      ? <SessionLeadSlot sessionId={session.id} avatar={leadAvatar} chevron={treeChevron} alwaysShowActions={alwaysShowActions} />
+      : treeChevron ?? (placeMark ? <RowPlaceSlot mark={placeMark} /> : <span aria-hidden className="h-3.5 w-3.5 flex-shrink-0" />);
+  const endPlaceMark = placeMark && !isTwoLineRow && (leadAvatar || treeChevron) ? <RowPlaceSlot mark={placeMark} /> : null;
 
   const streamingIndicator = isZombie
     ? <Icon name="error-warning" className="h-4 w-4 text-status-warning" />
@@ -271,8 +303,8 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
   const currentRecap = sessionRecapEnabled && !isStreaming
     ? getCurrentSessionAssist(session)?.recap || null
     : null;
-  const rowBadges = (hasPendingPermission || hasPendingForm)
-    ? <PendingRequestBadges hasPermission={hasPendingPermission} hasForm={hasPendingForm} />
+  const rowBadges = pendingBadgeCount > 0
+    ? <PendingRequestBadges hasPermission={hasPendingPermission} hasForm={hasPendingForm} onOpen={badgesOpenRequests ? openPendingRequest : undefined} />
     : null;
   const timelinePrBadge = isTimelineRow && primaryRef ? (
     <SessionRowPrBadge
@@ -293,26 +325,31 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
     openGuestSurface({ mode: pluginModeFromId(mark.guestId), directory: sessionDirectory, supported: true });
   };
 
+  const remoteOwner = operatorChildRemoteOwner(session.metadata);
   const rowBody = (
     <SessionTimelineRowBody
       compact={!isTwoLineRow}
       leadToggle={leadToggle}
-      leadIconClassName={leadToggle ? leadIconClassName : undefined}
-      leadMaskClassName={leadToggle && !alwaysShowActions ? 'group-hover:oc-lead-mask group-has-[:focus-visible]:oc-lead-mask' : undefined}
+      leadIconClassName={leadToggle ? 'opacity-0' : undefined}
       project={timelineProject}
       projectLabel={tooltipProjectLabel}
       title={sessionTitle}
-      titleClassName={isRowSelected || (isActive && !repeat)
+      titleMark={isTwoLineRow && leadAvatar ? <SessionLeadSlot sessionId={session.id} avatar={leadAvatar} chevron={null} alwaysShowActions={alwaysShowActions} /> : null}
+      titleClassName={isRowSelected || (isHighlighted && !repeat)
         ? 'text-interactive-selection-foreground'
-        : isActive
+        : isHighlighted
           ? 'text-foreground'
           : showUnreadStatus || hasPendingPermission || hasPendingForm
           ? 'font-semibold text-foreground'
           : isStreaming ? 'text-foreground' : 'oc-title-rest'}
       branchLabel={tooltipBranchLabel}
-      spaceMark={branchInSpace ? t('sessions.sidebar.group.space') : null}
+      placeMark={placeMark}
       statusDot={liveStateMark}
-      pinnedMarker={isPinnedSession && !isSessionActionPending && !hidePinnedMarker ? <PinnedMark /> : null}
+      pinnedMarker={<>
+        {isPinnedSession && !isSessionActionPending && !hidePinnedMarker ? <PinnedMark /> : null}
+        {remoteOwner ? <HubOwnedMark hub={remoteOwner.hubLabel} /> : null}
+        {archivedBucket ? null : <FolderGoneMark directory={session.directory} />}
+      </>}
       timeSlot={showActivityDuration && !waitingOnUser
         ? <SessionActivityDuration sessionId={session.id} running={isStreaming} className="typography-micro" />
         : null}
@@ -320,13 +357,15 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
       prBadge={timelinePrBadge}
       zombieIndicator={isTimelineRow ? streamingIndicator : null}
       goal={goalMark}
-      marks={guestMarks.length > 0 || (isTwoLineRow && isLead) ? <>
-        {isTwoLineRow && isLead ? <SessionLeadSlot chevron={null} alwaysShowActions={alwaysShowActions} /> : null}
+      marks={endPlaceMark || guestMarks.length > 0 ? <>
+        {endPlaceMark}
         {guestMarks.length > 0 ? <GuestRowMarks marks={guestMarks} onOpen={openGuestMark} /> : null}
       </> : null}
-      badges={rowBadges}
+      badges={badgesAtRowEnd ? null : rowBadges}
+      endBadges={badgesAtRowEnd ? rowBadges : null}
       doneHint={showDoneHint ? <DoneHintMark /> : null}
-      metaPaddingClass={isTimelineRow && alwaysShowActions
+      metaActionsRoomClass={actionLayout.endBadgeActionsRoomClass}
+      metaPaddingClass={isTimelineRow && alwaysShowActions && !vscodeRoomBesideBadges
         ? (showQuickArchiveAction ? 'pe-13' : 'pe-7')
         : undefined}
       hideMetaOnHoverClass={alwaysShowActions && !isVSCode ? '' : actionLayout.coveredMetaFadeClass}
@@ -347,15 +386,16 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
                 data-session-row-box=""
                 data-session-scope={selectionScopeKey ?? ''}
                 data-session-archived={archivedBucket ? '1' : '0'}
-                aria-current={isActive ? 'page' : undefined}
+                data-theme-part="session-row" data-session-activity={waitingOnUser ? 'waiting' : isStreaming ? 'busy' : isFailed ? 'failed' : 'idle'}
+                aria-current={isActive ? 'page' : showsOpenHiddenSession ? 'true' : undefined}
                 onClick={interactions.handleRowBackgroundClick}
                 style={{ paddingInlineStart: isTwoLineRow ? sessionDetailedRowPaddingLeft(depth) : sessionTreeRowPaddingLeft(depth) }}
                 className={cn(
                   'group relative my-0.5 flex cursor-pointer items-center rounded-md pe-2.5',
                   !isTwoLineRow && 'gap-1.5',
                   isTwoLineRow ? 'py-1.5' : 'py-[5px]',
-                  !(isRowSelected || (isActive && !repeat)) && 'hover:bg-interactive-hover/60',
-                  (isRowSelected || (isActive && !repeat)) && 'oc-selected text-interactive-selection-foreground',
+                  !(isRowSelected || (isHighlighted && !repeat)) && 'hover:bg-interactive-hover/60',
+                  (isRowSelected || (isHighlighted && !repeat)) && 'oc-selected text-interactive-selection-foreground',
                   isRowSelected && 'ring-1 ring-inset ring-border',
                 )}
               />
@@ -393,7 +433,7 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
                     interactions.isTouchPressed && 'bg-interactive-hover/70',
                     isTimelineRow || !alwaysShowActions
                       ? undefined
-                      : (isVSCode ? vscodeAlwaysActionPaddingClass : alwaysActionPaddingClass),
+                      : (isVSCode ? (vscodeRoomBesideBadges ? undefined : vscodeAlwaysActionPaddingClass) : alwaysActionPaddingClass),
                   )}
                 >
                   {rowBody}
@@ -407,7 +447,8 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
                     compactUpdatedLabel={sessionCompactUpdatedLabel}
                     projectLabel={tooltipProjectLabel}
                     branchLabel={tooltipBranchLabel}
-                    branchInSpace={branchInSpace}
+                    branchPlace={branchPlace}
+                    machineName={machineName}
                     branchPrIconColor={branchPrIconColor}
                     refLines={refLines}
                     trackerDirectory={trackerDirectory}

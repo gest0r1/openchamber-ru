@@ -37,11 +37,13 @@ const manualTimers = () => {
     },
     delays,
     delivered: () => finishAttempt?.(),
-    // At most `limit` timers, so a delivery that keeps failing ends the test.
+    // At most `limit` callbacks, so a delivery that keeps failing ends the test.
     run: async (limit = 50) => {
-      for (let ran = 0; queue.length > 0 && ran < limit; ran += 1) {
+      let ran = 0;
+      while (queue.length > 0 && ran < limit) {
         const timer = queue.shift();
         if (timer.cleared) continue;
+        ran += 1;
         // Each attempt either schedules its retry or publishes its saved delivery.
         const finished = new Promise((resolve) => { finishAttempt = resolve; });
         timer.fn();
@@ -89,7 +91,7 @@ const deliveredFields = (text) => {
   return JSON.parse(lines[2]);
 };
 
-const open = { sessionId: 'ses_1', callId: 'call_1', title: 'Pick a layout', question: 'Which layout?', directory: '/repo' };
+const open = { sessionId: 'ses_1', callId: 'call_1', title: 'Pick a layout', field: 'ui', question: 'Which layout?', directory: '/repo' };
 
 describe('later pages', () => {
   it('delivers an answer once, as a steer that starts a turn when the session is idle', async () => {
@@ -161,6 +163,22 @@ describe('later pages', () => {
     await third.pages.load();
     await third.run();
     expect(third.posts).toHaveLength(0);
+  });
+
+  it('tells the agent an html page threw, also when it reports after a restart', async () => {
+    const dataDir = await tempDir();
+    const first = createPages(dataDir);
+    await first.pages.open({ ...open, field: 'html' });
+
+    const second = createPages(dataDir);
+    await second.pages.load();
+    await second.pages.answer({ sessionId: 'ses_1', callId: 'call_1', notDrawn: ['Uncaught ReferenceError: draw is not defined'] });
+    await second.run();
+
+    const { text } = second.posts[0].body;
+    expect(text).toContain('The script of a page you showed earlier');
+    expect(text).not.toContain('saw its source');
+    expect(deliveredFields(text)).toEqual({ title: 'Pick a layout', page: 'Which layout?', errors: ['Uncaught ReferenceError: draw is not defined'] });
   });
 
   it('forgets the pages of a deleted session', async () => {
@@ -260,5 +278,74 @@ describe('later pages', () => {
     const { pages } = createPages(dataDir);
     await pages.open(open);
     await expect(pages.open(open)).rejects.toMatchObject({ statusCode: 409 });
+  });
+
+  it('does not deliver or broadcast undelivered before OpenCode connects, and resets deliveryFailures on connect', async () => {
+    const dataDir = await tempDir();
+    const first = createPages(dataDir, { statuses: [500] });
+    await first.pages.open(open);
+    await first.pages.answer({ sessionId: 'ses_1', callId: 'call_1', summary: 'B' });
+    await first.pages.flush();
+    first.pages.stop();
+
+    let connected = false;
+    let statusHandler = () => {};
+    const hub = {
+      isConnected: () => connected,
+      subscribeEvent: () => () => {},
+      subscribeStatus: (handler) => { statusHandler = handler; return () => {}; },
+    };
+    const broadcastUiEvent = vi.fn();
+    const second = createPages(dataDir, { statuses: Array(8).fill(500), broadcastUiEvent });
+    second.pages.start(hub);
+    await second.pages.load();
+    await second.run();
+
+    expect(second.posts).toHaveLength(0);
+    expect(broadcastUiEvent).not.toHaveBeenCalled();
+    expect(second.pages.snapshot().pages[0]).not.toHaveProperty('undelivered');
+
+    connected = true;
+    statusHandler({ type: 'connect' });
+    await second.run(7);
+    expect(second.posts).toHaveLength(7);
+    expect(second.pages.snapshot().pages[0]).toMatchObject({ status: 'answered', undelivered: true });
+
+    const failed = second.pages.snapshot();
+    // Reconnect resets backoff without changing the public delivery state.
+    statusHandler({ type: 'connect' });
+    expect(second.pages.snapshot()).toEqual(failed);
+    await second.run(1);
+    expect(second.posts).toHaveLength(8);
+    expect(second.delays.at(-1)).toBe(0);
+    expect(second.pages.snapshot()).toEqual(failed);
+    await second.run();
+    expect(second.posts).toHaveLength(9);
+    expect(second.pages.snapshot().pages[0]).not.toHaveProperty('undelivered');
+  });
+
+  it('stop() clears pending delivery timers, unsubscribes from the hub, and prevents post-stop delivery', async () => {
+    const dataDir = await tempDir();
+    const unsubEvent = vi.fn();
+    const unsubStatus = vi.fn();
+    let statusHandler = () => {};
+    const hub = {
+      isConnected: () => true,
+      subscribeEvent: () => unsubEvent,
+      subscribeStatus: (handler) => { statusHandler = handler; return unsubStatus; },
+    };
+    const { pages, posts, run } = createPages(dataDir);
+    pages.start(hub);
+    await pages.open(open);
+    await pages.answer({ sessionId: 'ses_1', callId: 'call_1', summary: 'B' });
+
+    pages.stop();
+    expect(unsubEvent).toHaveBeenCalledTimes(1);
+    expect(unsubStatus).toHaveBeenCalledTimes(1);
+
+    await run();
+    statusHandler({ type: 'connect' });
+    await run();
+    expect(posts).toHaveLength(0);
   });
 });

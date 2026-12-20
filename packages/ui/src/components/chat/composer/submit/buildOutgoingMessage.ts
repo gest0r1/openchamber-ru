@@ -8,6 +8,7 @@ import { withoutShareLinkKeys } from '@/lib/received-pages/link';
 import { contextPayloadFromDraft, createContextPart, type ContextPartMetadata, type ContextPartPayload } from '@/lib/messages/contextParts';
 
 export interface OutgoingPart {
+    id?: string;
     text: string;
     attachments?: AttachedFile[];
     synthetic?: boolean;
@@ -26,6 +27,7 @@ export interface OutgoingMessage {
 export interface QueuedInput {
     text: string;
     agentMention?: string;
+    skills?: readonly string[];
     attachments?: AttachedFile[];
     context?: readonly QueuedContextPart[];
 }
@@ -39,7 +41,7 @@ export type ComposerContextReference =
     | { kind: 'repository-issue'; provider?: SourceControlProvider; number: number; title: string; url: string; contextText: string }
     | { kind: 'repository-discussion'; provider: SourceControlProvider; number: number; title: string; url: string; contextText: string }
     | { kind: 'change-request'; provider: SourceControlProvider; number: number; title: string; url: string; sourceLinks?: string[]; context: string }
-    | { kind: 'tracker-item'; provider: string; identifier: string; title: string; url: string; contextText: string }
+    | { kind: 'tracker-item'; provider: string; identifier: string; title: string; url: string; instance?: string; contextText: string }
     | {
         kind: 'guest';
         providerId: string;
@@ -56,7 +58,7 @@ export type ComposerContextReference =
 
 export interface ComposerContextInput {
     inlineComments: readonly InlineCommentDraft[];
-    syntheticTexts: readonly string[];
+    synthetic: readonly { text: string; id?: string }[];
     references: readonly ComposerContextReference[];
 }
 
@@ -87,11 +89,12 @@ export function buildOutgoingMessage(
     };
 
     const skillNames: string[] = [];
-    const noteSkills = (text: string) => {
-        for (const name of deps.collectSkillNames(text)) {
+    const noteSkillNames = (names: readonly string[]) => {
+        for (const name of names) {
             if (!skillNames.includes(name)) skillNames.push(name);
         }
     };
+    const noteSkills = (text: string) => noteSkillNames(deps.collectSkillNames(text));
 
     const noteAgent = (name?: string) => {
         if (!agentMentionName && name) agentMentionName = name;
@@ -107,6 +110,7 @@ export function buildOutgoingMessage(
 
     for (const queued of input.queued) {
         noteAgent(queued.agentMention);
+        noteSkillNames(queued.skills ?? []);
         addText(queued.text);
         primaryAttachments.push(...deps.sanitizeAttachments(queued.attachments));
         additionalParts.push(...queuedContextToParts(queued.context ?? []));
@@ -123,7 +127,7 @@ export function buildOutgoingMessage(
     const primaryText = texts.join('\n\n');
 
     additionalParts.push(...queuedContextToParts(
-        buildComposerContext(input, null),
+        buildComposerContext(input),
     ));
 
     return {
@@ -136,10 +140,7 @@ export function buildOutgoingMessage(
     };
 }
 
-export function buildComposerContext(
-    input: ComposerContextInput,
-    skillInstruction: string | null,
-): QueuedContextPart[] {
+export function buildComposerContext(input: ComposerContextInput): QueuedContextPart[] {
     const context: QueuedContextPart[] = [];
     const attach = (part: { text: string; metadata: ContextPartMetadata }) => {
         context.push({ kind: 'context', text: part.text, metadata: part.metadata });
@@ -149,8 +150,8 @@ export function buildComposerContext(
         attach(createContextPart(contextPayloadFromDraft(draft)));
     }
 
-    for (const text of input.syntheticTexts) {
-        context.push({ kind: 'synthetic', text });
+    for (const { text, id } of input.synthetic) {
+        context.push({ kind: 'synthetic', text, ...(id && { id }) });
     }
 
     for (const reference of input.references) {
@@ -173,8 +174,10 @@ export function buildComposerContext(
                 break;
             }
             case 'tracker-item': {
-                const { provider, identifier, title, url, contextText } = reference;
-                attach(createContextPart({ kind: 'tracker-item', provider, identifier, title, url }, contextText));
+                const { provider, identifier, title, url, instance, contextText } = reference;
+                const payload: Extract<ContextPartPayload, { kind: 'tracker-item' }> = { kind: 'tracker-item', provider, identifier, title, url };
+                if (instance) payload.instance = instance;
+                attach(createContextPart(payload, contextText));
                 break;
             }
             case 'guest': {
@@ -212,10 +215,6 @@ export function buildComposerContext(
         }
     }
 
-    if (skillInstruction) {
-        context.push({ kind: 'instruction', text: skillInstruction });
-    }
-
     return context;
 }
 
@@ -223,7 +222,7 @@ export function queuedContextToParts(context: readonly QueuedContextPart[]): Out
     const parts: OutgoingPart[] = [];
     for (const part of context) {
         if (part.kind !== 'context') {
-            parts.push({ text: part.text, synthetic: true });
+            parts.push({ text: part.text, synthetic: true, ...(part.kind === 'synthetic' && part.id && { id: part.id }) });
             continue;
         }
         if (part.instructions) parts.push({ text: part.instructions, synthetic: true });

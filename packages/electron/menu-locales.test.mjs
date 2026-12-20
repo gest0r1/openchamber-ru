@@ -32,6 +32,8 @@ test('normalizeMenuLocale keeps translated locales and defaults everything else 
   assert.equal(normalizeMenuLocale('en'), 'en');
   assert.equal(normalizeMenuLocale('de'), 'de');
   assert.equal(normalizeMenuLocale('uk'), 'uk');
+  assert.equal(normalizeMenuLocale('ru'), 'ru');
+  assert.equal(menuLabel('ru', 'newSession'), 'Новая сессия');
   assert.equal(normalizeMenuLocale('pt-BR'), 'pt-BR');
   assert.equal(normalizeMenuLocale('xx'), 'en');
   assert.equal(normalizeMenuLocale(undefined), 'en');

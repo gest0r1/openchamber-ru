@@ -67,6 +67,14 @@ export const OPENCHAMBER_TOOLS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     isAvailable: (ctx) => !ctx.isVSCode,
   },
   {
+    id: 'sessions.agent-actions-tool',
+    page: 'general',
+    titleKey: 'settings.openchamber.tools.field.agentActionsTool',
+    descriptionKey: 'settings.openchamber.tools.field.agentActionsToolSummary',
+    keywords: ['agent', 'tool', 'project', 'actions', 'run', 'dev server', 'app', 'openchamber'],
+    isAvailable: (ctx) => !ctx.isVSCode,
+  },
+  {
     id: 'sessions.agent-image-tool',
     page: 'general',
     titleKey: 'settings.openchamber.tools.field.agentImageTool',
@@ -152,5 +160,13 @@ export const OPENCHAMBER_TOOLS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     descriptionKey: 'settings.openchamber.tools.workflowAutoApprove.info',
     keywords: ['workflow', 'workflows', 'approve', 'approval', 'auto', 'automatic', 'start', 'without asking', 'unattended', 'overnight', 'lead', 'leads'],
     isAvailable: (ctx) => !ctx.isVSCode && useUIStore.getState().agentWorkflowFeatureAvailable && useUIStore.getState().agentWorkflowToolEnabled,
+  },
+  {
+    id: 'sessions.lead-auto-compact',
+    page: 'general',
+    titleKey: 'settings.openchamber.tools.field.leadCompaction',
+    descriptionKey: 'settings.openchamber.tools.field.leadCompactionSummary',
+    keywords: ['lead', 'leads', 'compact', 'compaction', 'shorten', 'context', 'sleep', 'idle', 'automatic', 'auto'],
+    isAvailable: (ctx) => !ctx.isVSCode,
   },
 ];

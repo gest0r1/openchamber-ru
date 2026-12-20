@@ -105,4 +105,25 @@ export const questionsInChatI18n = {
     'settings.openchamber.visual.option.questionsPlacement.chat.label': 'في المحادثة',
     'chat.formDock.showInChatAria': 'عرض السؤال في المحادثة',
   },
+  it: {
+    'settings.openchamber.visual.field.questionsPlacement': 'Domande',
+    'settings.openchamber.visual.field.questionsPlacementInfo': "Dove compaiono le domande di un agente: in un pop-up sopra il campo del messaggio, o come scheda nella chat dopo il messaggio dell'agente. Vale per questo dispositivo.",
+    'settings.openchamber.visual.option.questionsPlacement.popup.label': 'Pop-up',
+    'settings.openchamber.visual.option.questionsPlacement.chat.label': 'Nella chat',
+    'chat.formDock.showInChatAria': 'Mostra la domanda nella chat',
+  },
+  gl: {
+    "settings.openchamber.visual.field.questionsPlacement": "Preguntas",
+    "settings.openchamber.visual.field.questionsPlacementInfo": "Onde aparece a pregunta dun axente: nunha xanela emerxente sobre a caixa de mensaxe ou como tarxeta no chat despois da mensaxe do axente. Aplícase a este dispositivo.",
+    "settings.openchamber.visual.option.questionsPlacement.popup.label": "Xanela emerxente",
+    "settings.openchamber.visual.option.questionsPlacement.chat.label": "No chat",
+    "chat.formDock.showInChatAria": "Amosar a pregunta no chat",
+  },
+  ru: {
+    'settings.openchamber.visual.field.questionsPlacement': "Вопросы",
+    'settings.openchamber.visual.field.questionsPlacementInfo': "Где показывать вопрос агента: во всплывающем окне над полем ввода или карточкой в чате после сообщения агента. Настройка действует только на этом устройстве.",
+    'settings.openchamber.visual.option.questionsPlacement.popup.label': "Всплывающее окно",
+    'settings.openchamber.visual.option.questionsPlacement.chat.label': "В чате",
+    'chat.formDock.showInChatAria': "Показать вопрос в чате",
+  },
 } as const;

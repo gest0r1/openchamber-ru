@@ -87,3 +87,19 @@ test('a fork release x.y.z.n keeps packages on the upstream version and tags the
     }
   }
 });
+
+test('an explicit null release request leaves a verified package unpublished', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-paused-'));
+  try {
+    fs.mkdirSync(path.join(dir, '.github'));
+    fs.writeFileSync(path.join(dir, '.github/release-request.json'), JSON.stringify({ version: null }));
+    const output = path.join(dir, 'outputs');
+    const result = spawnSync('bash', ['-c', identityStep.run], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, EVENT_NAME: 'workflow_run', GITHUB_OUTPUT: output },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(output, 'utf8').trim(), 'proceed=false');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

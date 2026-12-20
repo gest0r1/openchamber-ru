@@ -2,7 +2,10 @@ import React from 'react';
 import { UsageCard } from './UsageCard';
 import { QuotaCredentials } from './QuotaCredentials';
 import { ConsoleBudgetsSection } from './ConsoleBudgetsSection';
-import { useQuotaAutoRefresh, useQuotaProviders, useQuotaStore } from '@/stores/useQuotaStore';
+import { useQuotaAutoRefresh, useQuotaDropdownProviderIds, useQuotaProviders, useQuotaScope, useQuotaStore } from '@/stores/useQuotaStore';
+import { retryMachine } from '@/lib/locations/nodes-api';
+import { SettingsMachineUnavailable, type MachineUnavailableReason } from '@/components/sections/shared/SettingsMachineUnavailable';
+import { useUsageMachine } from './useUsageMachine';
 import { updateDesktopSettings } from '@/lib/persistence';
 import { QuotaProviderLogo } from '@/components/usage/QuotaProviderLogo';
 import { selectVisibleModelNames, toggleVisibleModel } from '@/components/usage/usageModelSelection';
@@ -12,7 +15,7 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible';
 import type { UsageWindows, QuotaProviderId } from '@/types';
-import { getAllModelFamilies, getDisplayModelName, sortModelFamilies, groupModelsByFamilyWithGetter } from '@/lib/quota/model-families';
+import { getAllModelFamilies, sortModelFamilies, groupModelsByFamilyWithGetter } from '@/lib/quota/model-families';
 import { Icon } from "@/components/icon/Icon";
 import { useI18n } from '@/lib/i18n';
 import { useWaitingBlink } from '@/hooks/useDurationTicker';
@@ -42,24 +45,28 @@ interface ModelInfo {
 export const UsagePage: React.FC = () => {
   const { t } = useI18n();
   const timeFormatPreference = useUIStore((state) => state.timeFormatPreference);
-  const results = useQuotaStore((state) => state.results);
+  const { machine, online, name: machineName, reach } = useUsageMachine();
+  const results = useQuotaScope(machine, (scope) => scope.results);
   const selectedProviderId = useQuotaStore((state) => state.selectedProviderId);
   const setSelectedProvider = useQuotaStore((state) => state.setSelectedProvider);
-  const isLoading = useQuotaStore((state) => state.isLoading);
+  const ensureLoadedForRuntime = useQuotaStore((state) => state.ensureLoadedForRuntime);
+  const isLoading = useQuotaScope(machine, (scope) => scope.isLoading);
   const blink = useWaitingBlink(isLoading);
-  const lastUpdated = useQuotaStore((state) => state.lastUpdated);
-  const refreshErrors = useQuotaStore((state) => state.refreshErrors);
-  const dropdownProviderIds = useQuotaStore((state) => state.dropdownProviderIds);
+  const lastUpdated = useQuotaScope(machine, (scope) => scope.lastUpdated);
+  const refreshErrors = useQuotaScope(machine, (scope) => scope.refreshErrors);
+  const unavailable = useQuotaScope(machine, (scope) => scope.unavailable);
+  const scopeLoaded = useQuotaScope(machine, (scope) => scope.loadedRuntimeKey !== null);
+  const dropdownProviderIds = useQuotaDropdownProviderIds(machine);
   const setProviderInDropdown = useQuotaStore((state) => state.setProviderInDropdown);
   const selectedModels = useQuotaStore((state) => state.selectedModels);
   const setSelectedModels = useQuotaStore((state) => state.setSelectedModels);
   const applyDefaultSelections = useQuotaStore((state) => state.applyDefaultSelections);
-  const providers = useQuotaProviders();
+  const providers = useQuotaProviders(machine);
 
-  useQuotaAutoRefresh(true, true);
+  useQuotaAutoRefresh(online, true, machine);
 
   React.useEffect(() => {
-    if (selectedProviderId) {
+    if (selectedProviderId && (!scopeLoaded || providers.some((provider) => provider.id === selectedProviderId))) {
       return;
     }
     if (results.length === 0) {
@@ -67,7 +74,7 @@ export const UsagePage: React.FC = () => {
     }
     const firstConfigured = results.find((entry) => entry.configured)?.providerId;
     setSelectedProvider(firstConfigured ?? providers[0]?.id ?? null);
-  }, [providers, results, selectedProviderId, setSelectedProvider]);
+  }, [providers, results, scopeLoaded, selectedProviderId, setSelectedProvider]);
 
   const selectedResult = results.find((entry) => entry.providerId === selectedProviderId) ?? null;
 
@@ -158,6 +165,29 @@ export const UsagePage: React.FC = () => {
     void updateDesktopSettings({ usageSelectedModels: { ...selectedModels, [selectedProviderId]: nextSelected } });
   }, [providerModelNames, providerSelectedModels, selectedModels, selectedProviderId, setSelectedModels]);
 
+  const machineUnavailable: MachineUnavailableReason | null = machine === null
+    ? null
+    : !online
+      ? (reach === 'checking' ? null : reach === 'needs_update' ? 'outdated' : reach === 'refused' ? 'forbidden' : 'offline')
+      : unavailable;
+  if (machine && machineUnavailable) {
+    return (
+      <SettingsMachineUnavailable area="usage" machine={machine} name={machineName ?? machine} reason={machineUnavailable} onRetry={() => {
+        void retryMachine(machine).catch(() => undefined).then(() => ensureLoadedForRuntime({ refresh: true, allProviders: true, machine }));
+      }} />
+    );
+  }
+  if (machine && !online) return null;
+
+  const providerNotConfigured = (
+    <>
+      <p className="typography-ui-label font-medium text-[var(--status-warning)]">{t('settings.usage.page.state.providerNotConfiguredTitle')}</p>
+      <p className="typography-meta text-[var(--status-warning)]/80 mt-1">
+        {t('settings.usage.page.state.providerNotConfiguredDescription')}
+      </p>
+    </>
+  );
+
   if (!selectedProviderId) {
     return (
         <div className="flex h-full items-center justify-center text-muted-foreground">
@@ -212,25 +242,33 @@ export const UsagePage: React.FC = () => {
 
       {selectedResult && !selectedResult.configured && !hasCredentialsForm && (
         <div className="mb-8 rounded-lg bg-[var(--status-warning-background)] px-4 py-3">
-          {selectedProviderId === 'claude' ? (
+          {machine ? (
+            <>
+              <p className="typography-ui-label font-medium text-[var(--status-warning)]">
+                {selectedProviderId === 'claude' ? t('settings.usage.page.state.claudeSignedOutTitle') : t('settings.usage.page.state.providerNotConfiguredTitle')}
+              </p>
+              <p dir="auto" className="typography-meta text-[var(--status-warning)] mt-1">{t('settings.usage.page.state.setUpOnMachine', { machine: machineName ?? machine })}</p>
+            </>
+          ) : selectedProviderId === 'claude' ? (
             <>
               <p className="typography-ui-label font-medium text-[var(--status-warning)]">{t('settings.usage.page.state.claudeSignedOutTitle')}</p>
               <p className="typography-meta text-[var(--status-warning)]/80 mt-1">{t('settings.usage.page.state.claudeSignInCommand')}</p>
-               <code className="typography-code mt-1.5 block whitespace-pre-wrap break-all rounded bg-muted/50 px-2 py-1.5 text-xs text-foreground">claude auth login</code>
+              <code className="typography-code mt-1.5 block whitespace-pre-wrap break-all rounded bg-muted/50 px-2 py-1.5 text-xs text-foreground">claude auth login</code>
             </>
           ) : (
-            <>
-              <p className="typography-ui-label font-medium text-[var(--status-warning)]">{t('settings.usage.page.state.providerNotConfiguredTitle')}</p>
-              <p className="typography-meta text-[var(--status-warning)]/80 mt-1">
-                {t('settings.usage.page.state.providerNotConfiguredDescription')}
-              </p>
-            </>
+            providerNotConfigured
           )}
         </div>
       )}
 
-      {credentialProviderId && (
+      {credentialProviderId && !machine && (
         <QuotaCredentials providerId={credentialProviderId} providerName={providerName} />
+      )}
+      {credentialProviderId && machine && selectedResult && !selectedResult.configured && (
+        <div className="mb-8 rounded-lg bg-[var(--status-warning-background)] px-4 py-3">
+          <p className="typography-ui-label font-medium text-[var(--status-warning)]">{t('settings.usage.page.state.providerNotConfiguredTitle')}</p>
+          <p dir="auto" className="typography-meta text-[var(--status-warning)] mt-1">{t('settings.usage.page.state.setUpOnMachine', { machine: machineName ?? machine })}</p>
+        </div>
       )}
 
       {usage?.windows && Object.keys(usage.windows).length > 0 && (
@@ -240,7 +278,7 @@ export const UsagePage: React.FC = () => {
         >
           <div className="divide-y divide-[var(--surface-subtle)]">
             {Object.entries(usage.windows).map(([label, window]) => (
-              <UsageCard key={label} title={label} window={window} providerId={selectedProviderId} showGiftReset />
+              <UsageCard key={label} title={label} window={window} providerId={selectedProviderId} showGiftReset machine={machine} />
             ))}
           </div>
         </SettingsSection>
@@ -290,7 +328,7 @@ export const UsagePage: React.FC = () => {
                           <UsageCard
                             key={model.name}
                             title={label}
-                            subtitle={getDisplayModelName(model.name)}
+                            subtitle={model.name}
                             window={window}
                             providerId={selectedProviderId}
                             showToggle
@@ -344,7 +382,7 @@ export const UsagePage: React.FC = () => {
                           <UsageCard
                             key={model.name}
                             title={label}
-                            subtitle={getDisplayModelName(model.name)}
+                            subtitle={model.name}
                             window={window}
                             providerId={selectedProviderId}
                             showToggle

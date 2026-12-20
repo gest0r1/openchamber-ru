@@ -1,4 +1,5 @@
 import React from 'react';
+import { useSettingsRuntimeContext } from '@/hooks/useSettingsRuntimeContext';
 import {
   Command,
   CommandEmpty,
@@ -16,7 +17,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useUIStore } from '@/stores/useUIStore';
-import { useEnterpriseMode, useJevBlockedByEnterprise } from '@/stores/useEnterprisePolicyStore';
+import { guardGuestPageLeave } from '@/lib/guests/page-dirty';
 import { useSessionUIStore } from '@/sync/session-ui-store';
 import { useGlobalSessionsStore, resolveGlobalSessionDirectory } from '@/stores/useGlobalSessionsStore';
 import { orderVisibleRootSessions } from '@/lib/sessionListOrder';
@@ -34,7 +35,6 @@ import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useEffectiveDirectory } from '@/hooks/useEffectiveDirectory';
 import {
   addProject,
-  copyCurrentSessionId,
   openArchive,
   openMultiRun,
   openNotes,
@@ -51,10 +51,10 @@ import { useRuntimeAPIs } from '@/hooks/useRuntimeAPIs';
 import { toastContextFileOpenFailure, validateContextFileOpen } from '@/lib/contextFileOpenGuard';
 import { FileTypeIcon } from '@/components/icons/FileTypeIcon';
 import type { Session } from '@/lib/opencode/model';
-import { createCommands, type CommandEntry } from './commandPaletteCreateCommands';
+import { createCommands, sessionCopyCommands, type CommandEntry } from './commandPaletteCreateCommands';
 import { formatShortcutForDisplay, getEffectiveShortcutCombo, shortcutRegistry, type ShortcutActionId } from '@/lib/shortcuts';
-import { canUseElectronDesktopIPC, getMiniChatRuntimeArgs, invokeDesktop, isDesktopShell, isVSCodeRuntime, isWebRuntime } from '@/lib/desktop';
-import { SETTINGS_PAGE_METADATA, type SettingsRuntimeContext } from '@/lib/settings/metadata';
+import { canUseElectronDesktopIPC, getMiniChatRuntimeArgs, invokeDesktop, isDesktopShell, isVSCodeRuntime } from '@/lib/desktop';
+import { SETTINGS_PAGE_METADATA } from '@/lib/settings/metadata';
 
 const EMPTY_PINNED_SESSION_IDS = new Set<string>();
 import { getSettingsNavIcon } from '@/lib/settings/metadata';
@@ -231,10 +231,7 @@ export const CommandPalette: React.FC = () => {
   const overviewAvailable = useUIStore((state) => state.overviewFeatureAvailable);
   const commands = React.useMemo<CommandEntry[]>(() => {
     const list: CommandEntry[] = [
-      ...createCommands({ t, run, startSession: () => {
-        setSessionSwitcherOpen(false);
-        openNewSessionDraft();
-      } }),
+      ...createCommands({ t, run, startSession: () => guardGuestPageLeave(() => { setSessionSwitcherOpen(false); openNewSessionDraft(); }) }),
       {
         id: 'add-project',
         title: t('commandPalette.item.addProject'),
@@ -364,15 +361,7 @@ export const CommandPalette: React.FC = () => {
         searchText: t('commandPalette.item.pinSession'),
         onSelect: run(pinCurrentSession(t)),
       },
-      {
-        id: 'copy-session-id',
-        secondary: true,
-        title: t('commandPalette.item.copySessionId'),
-        icon: <Icon name="file-copy" className="me-2 h-4 w-4" />,
-        shortcutId: 'copy_current_session_id',
-        searchText: t('commandPalette.item.copySessionId'),
-        onSelect: run(copyCurrentSessionId(t)),
-      },
+      ...sessionCopyCommands({ t, run }),
       {
         id: 'open-multi-run',
         secondary: true,
@@ -535,7 +524,7 @@ export const CommandPalette: React.FC = () => {
     if (hasCurrentSession) {
       for (const entry of guestSessionActions(guestActions)) {
         list.push({
-          id: `extension-action:${entry.guest.id}:${entry.action.id}`,
+          id: `extension-action:${entry.nodeId ?? 'local'}:${entry.guest.id}:${entry.action.id}`,
           secondary: true,
           title: entry.action.label,
           detail: entry.guest.name,
@@ -550,40 +539,33 @@ export const CommandPalette: React.FC = () => {
       const authenticatedAsset = getRuntimeUrlResolver().authenticatedAsset;
       const guestsById = new Map(guestGuests.map((guest) => [guest.id, guest]));
       for (const entry of guestCommands) {
-        const guestIcon = guestsById.get(entry.guestId)?.icon ?? '';
+        const guestIcon = entry.nodeId ? '' : guestsById.get(entry.guestId)?.icon ?? '';
         const title = `/${entry.command.name}`;
         list.push({
-          id: `extension-command:${entry.guestId}:${entry.command.name}`,
+          id: `extension-command:${entry.nodeId ?? 'local'}:${entry.guestId}:${entry.command.name}`,
           secondary: true,
           title,
           detail: entry.guestName,
           icon: <GuestIcon icon={resolveGuestIconName(guestIcon)} iconSrc={guestPackageIconSrc(entry.guestId, guestIcon, authenticatedAsset)} className="me-2 h-4 w-4" />,
           searchText: title,
           keywords: `${entry.guestName} ${entry.command.description ?? ''}`,
-          onSelect: run(() => {
+          onSelect: run(() => guardGuestPageLeave(() => {
             const ui = useUIStore.getState();
             ui.setSettingsDialogOpen(false);
             ui.closeMainSurfaces();
             useInputStore.getState().setPendingInputText(entry.command.name, 'slash-command');
-          }),
+          })),
         });
       }
     }
     return list;
   }, [guestActions, guestCommands, guestGuests, hasCurrentSession, run, runCurrentSessionGuestAction]);
 
-  const routingAvailable = useUIStore((state) => state.routingFeatureAvailable);
-  const enterpriseMode = useEnterpriseMode();
-  const jevBlockedByEnterprise = useJevBlockedByEnterprise();
-  const settingsRuntimeCtx = React.useMemo<SettingsRuntimeContext>(() => {
-    const isDesktop = isDesktopShell();
-    return { isVSCode: isVSCodeRuntime(), isWeb: !isDesktop && isWebRuntime(), isDesktop, isMobile, routingAvailable, enterpriseMode, jevBlockedByEnterprise };
-  }, [isMobile, routingAvailable, enterpriseMode, jevBlockedByEnterprise]);
+  const settingsRuntimeCtx = useSettingsRuntimeContext(isDesktopShell(), isMobile);
 
   const settingsEntries = React.useMemo<CommandEntry[]>(() => {
     return SETTINGS_PAGE_METADATA
-      .filter((p) => p.slug !== 'home')
-      .filter((p) => (p.isAvailable ? p.isAvailable(settingsRuntimeCtx) : true))
+      .filter((page) => page.slug !== 'home' && (page.isAvailable?.(settingsRuntimeCtx) ?? true))
       .map((page) => {
         const iconName = getSettingsNavIcon(page.slug) ?? 'settings-3';
         const keywords = (page.keywords ?? []).join(' ');
@@ -699,28 +681,23 @@ export const CommandPalette: React.FC = () => {
 
   const messageSearchEnabled = useUIStore((state) => state.messageSearchEnabled);
   const messageSearchSupported = messageSearchEnabled && !isVSCodeRuntime();
-  const reasoningIndexed = useUIStore((state) => state.messageSearchReasoningEnabled);
-  const showReasoningTraces = useUIStore((state) => state.showReasoningTraces);
-  const reasoningSearchable = reasoningIndexed && showReasoningTraces;
   const { state: messageSearch, loadMore: loadMoreMessages } = useMessageSearch({
     query: trimmedQuery,
     enabled: isCommandPaletteOpen && messageSearchSupported,
     limit: view === 'messages' ? MESSAGE_PAGE_SIZE : MESSAGE_PREVIEW_LIMIT,
-    includeReasoning: showReasoningTraces,
     lifecycle: 'all',
   });
   const { state: archivedMessageSearch, loadMore: loadMoreArchivedMessages } = useMessageSearch({
     query: trimmedQuery,
     enabled: isCommandPaletteOpen && messageSearchSupported,
     limit: view === 'messages' ? MESSAGE_PAGE_SIZE : MESSAGE_PREVIEW_LIMIT,
-    includeReasoning: showReasoningTraces,
     lifecycle: 'archived',
   });
   const [unavailableStatus, setUnavailableStatus] = React.useState<MessageSearchServerStatus['state'] | null>(null);
   const [runtimeGeneration, setRuntimeGeneration] = React.useState(0);
   React.useEffect(() => subscribeRuntimeEndpointChanged(() => setRuntimeGeneration((generation) => generation + 1)), []);
   const runtimeKey = getRuntimeKey();
-  const unavailableProbeKey = `${runtimeKey}\u0000${runtimeGeneration}\u0000${debouncedQuery}\u0000${showReasoningTraces}`;
+  const unavailableProbeKey = `${runtimeKey}\u0000${runtimeGeneration}\u0000${debouncedQuery}`;
   const unavailableProbeKeyRef = React.useRef(unavailableProbeKey);
   unavailableProbeKeyRef.current = unavailableProbeKey;
   React.useEffect(() => {
@@ -742,7 +719,6 @@ export const CommandPalette: React.FC = () => {
   }, [isCommandPaletteOpen, messageSearch.status, messageSearchSupported, unavailableProbeKey]);
   const messageHits = ('hits' in messageSearch ? messageSearch.hits : []).flatMap((hit) => {
     if (!isSessionDirectoryAdmitted(hit.directory, projects, worktreesByProject)) return [];
-    if (hit.role === 'reasoning' && !reasoningSearchable) return [];
     if (archivedSessionIds.has(hit.sessionId)) return [{ ...hit, archived: true }];
     if (activeSessionIds.has(hit.sessionId)) return [{ ...hit, archived: false }];
     return [hit];
@@ -754,7 +730,6 @@ export const CommandPalette: React.FC = () => {
     !listedMessageKeys.has(`${hit.role}:${hit.id}`)
     && !activeSessionIds.has(hit.sessionId)
     && isSessionDirectoryAdmitted(hit.directory, projects, worktreesByProject)
-    && (hit.role !== 'reasoning' || reasoningSearchable)
   )) : [];
   const moreArchivedMessages = archivedAnswerUsable && archivedMessageSearch.status === 'ready' && archivedMessageSearch.next !== null;
 
@@ -894,30 +869,21 @@ export const CommandPalette: React.FC = () => {
     return [...groups.map((g) => g.key), 'messages'];
   }, [hasQuery, scoredCommands, scoredSettings, scoredSessions, scoredArchivedSessions, scoredFiles, scoredProjects]);
 
-  const handleOpenMessage = React.useCallback(
-    (hit: MessageSearchHit) => {
-      close();
-      requestReasoningReveal(hit.role === 'reasoning' ? hit.id : null);
-      void openSessionLink(hit.sessionId, hit.id);
-    },
-    [close],
-  );
+  const handleOpenMessage = React.useCallback((hit: MessageSearchHit) => {
+    close();
+    requestReasoningReveal(null);
+    void openSessionLink(hit.sessionId, hit.id);
+  }, [close]);
 
-  const handleOpenSession = React.useCallback(
-    (session: Session) => {
-      close();
-      setCurrentSession(session.id, resolveGlobalSessionDirectory(session));
-    },
-    [close, setCurrentSession],
-  );
+  const handleOpenSession = React.useCallback((session: Session) => {
+    close();
+    setCurrentSession(session.id, resolveGlobalSessionDirectory(session));
+  }, [close, setCurrentSession]);
 
-  const handleOpenArchivedSession = React.useCallback(
-    (session: Session) => {
-      close();
-      void openSessionLink(session.id, null);
-    },
-    [close],
-  );
+  const handleOpenArchivedSession = React.useCallback((session: Session) => {
+    close();
+    void openSessionLink(session.id, null);
+  }, [close]);
 
   const handleOpenFile = React.useCallback(
     async (filePath: string) => {
@@ -933,13 +899,10 @@ export const CommandPalette: React.FC = () => {
     [currentRoot, filesApi, openContextFile, close],
   );
 
-  const handleOpenProject = React.useCallback(
-    (projectId: string, projectPath: string) => {
-      close();
-      openNewSessionDraft({ selectedProjectId: projectId, directoryOverride: projectPath });
-    },
-    [close, openNewSessionDraft],
-  );
+  const handleOpenProject = React.useCallback((projectId: string, projectPath: string) => {
+    close();
+    guardGuestPageLeave(() => openNewSessionDraft({ selectedProjectId: projectId, directoryOverride: projectPath }));
+  }, [close, openNewSessionDraft]);
 
   const shortcut = React.useCallback(
     (actionId: ShortcutActionId) =>

@@ -18,6 +18,7 @@ import { GuestIcon } from '@/components/layout/GuestRailIcon';
 import { useGuestActions } from '@/hooks/useGuestSurfaces';
 import { guestActionsWhere } from '@/lib/guests/actions';
 import { runGuestAction } from '@/lib/guests/run-action';
+import { useChatGuestScope } from '@/lib/guests/machine-scope-context';
 
 export interface InlineCommentInputProps {
   initialText?: string;
@@ -64,8 +65,10 @@ export function InlineCommentInput({
 }: InlineCommentInputProps) {
   const { t } = useI18n();
   const { isMobile } = useDeviceInfo();
+  const chatScope = useChatGuestScope();
   const lineActions = guestActionsWhere(useGuestActions(), 'diff');
   const [text, setText] = React.useState(initialText);
+  const [closeTooltipOpen, setCloseTooltipOpen] = React.useState(false);
   const [addingToReview, setAddingToReview] = React.useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const saveShortcut = formatShortcutForDisplay('enter');
@@ -80,6 +83,7 @@ export function InlineCommentInput({
 
   const handleTextChange = (value: string) => {
     setText(value);
+    if (!value.trim()) setCloseTooltipOpen(false);
     onTextChange?.(value);
   };
 
@@ -165,7 +169,12 @@ export function InlineCommentInput({
     if (event.key === 'Enter' && commentKeys.shouldSubmit(event)) {
       event.preventDefault();
       save();
-    } else if (event.key === 'Escape') {
+    }
+  };
+
+  const handleContainerKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || isIMECompositionEvent(event)) return;
+    if (event.key === 'Escape') {
       event.preventDefault();
       onCancel();
     }
@@ -196,6 +205,12 @@ export function InlineCommentInput({
     save();
   };
 
+  const handleCancelClick = (e: React.MouseEvent | React.TouchEvent | React.PointerEvent) => {
+    e.stopPropagation();
+    onCancel();
+  };
+
+  const hasText = Boolean(text.trim());
   const compactAttach = isMobile && Boolean(suggestionCode) && !saveLabel;
 
   const commentContext = (
@@ -208,7 +223,7 @@ export function InlineCommentInput({
   return (
     <div
       className={cn(
-        'w-full max-w-[min(100%,calc(var(--oc-editor-width,var(--oc-context-panel-width,100vw))-var(--oc-editor-gutter-width,0px)))] font-sans',
+        'w-full max-w-[min(100%,calc(var(--oc-editor-width,100vw)-var(--oc-editor-gutter-width,0px)))] font-sans',
         !floating && band && 'oc-inline-comment-band px-3 py-2',
         className
       )}
@@ -217,6 +232,7 @@ export function InlineCommentInput({
         backgroundColor: floating || !band ? undefined : bandColor,
       }}
       data-comment-input="true"
+      onKeyDown={handleContainerKeyDown}
       onPointerDown={(e) => e.stopPropagation()}
       onTouchStart={(e) => e.stopPropagation()}
     >
@@ -228,6 +244,30 @@ export function InlineCommentInput({
             : 'oc-raised oc-field rounded-lg bg-[var(--surface-elevated)]',
         )}
       >
+        {floating ? (
+          <Tooltip open={hasText && closeTooltipOpen} onOpenChange={(next) => setCloseTooltipOpen(hasText && next)}>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={handleCancelClick}
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                disabled={!hasText}
+                tabIndex={hasText ? 0 : -1}
+                aria-hidden={!hasText}
+                className={cn(
+                  'oc-glass-popover oc-glass-floating absolute -start-1 -top-1 z-10 flex items-center justify-center rounded-full text-muted-foreground transition-[opacity,transform,color] duration-150 hover:text-foreground',
+                  hasText ? 'scale-100 opacity-100' : 'pointer-events-none scale-75 opacity-0',
+                  isMobile ? 'size-6' : 'size-5',
+                )}
+                aria-label={t('inlineComment.actions.cancel')}
+              >
+                <Icon name="close" className={isMobile ? 'size-3.5' : 'size-3'} />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="top" sideOffset={6}>{t('inlineComment.actions.cancel')}</TooltipContent>
+          </Tooltip>
+        ) : null}
         {fieldPicker.picker}
         {isMobile && !floating ? <div className="px-3 pt-2">{commentContext}</div> : null}
         <textarea
@@ -262,7 +302,7 @@ export function InlineCommentInput({
                 onClick={handleSaveClick}
                 onPointerDown={(e) => e.stopPropagation()}
                 onTouchStart={(e) => e.stopPropagation()}
-                disabled={!text.trim()}
+                disabled={!hasText}
                 className={cn(
                   'mb-0.5 flex shrink-0 items-center justify-center rounded-full bg-[var(--primary-base)] text-[var(--primary-foreground)] transition-opacity duration-150 hover:opacity-90 disabled:opacity-40',
                   isMobile ? 'h-9 w-9' : 'h-8 w-8'
@@ -287,7 +327,7 @@ export function InlineCommentInput({
                 startLine: lineRange.start,
                 endLine: lineRange.end,
                 ...(lineRange.side ? { side: lineRange.side } : {}),
-              }, t);
+              }, t, undefined, chatScope);
               return isMobile ? (
                 <Button key={`${entry.guest.id}:${entry.action.id}`} type="button" variant="ghost" size="sm" className="min-w-0 shrink gap-1.5 px-1.5 text-muted-foreground" onClick={runLineAction}>
                   <GuestIcon icon={entry.icon} iconSrc={entry.iconSrc} className="size-4 shrink-0" />
@@ -331,6 +371,30 @@ export function InlineCommentInput({
                 {t('review.action.addToReview')}
               </Button>
             ) : null}
+            <Tooltip open={hasText && closeTooltipOpen} onOpenChange={(next) => setCloseTooltipOpen(hasText && next)}>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  disabled={!hasText}
+                  tabIndex={hasText ? 0 : -1}
+                  aria-hidden={!hasText}
+                  className={cn(
+                    'shrink-0 text-muted-foreground transition-[opacity,transform,color,background-color] duration-150',
+                    hasText ? 'scale-100 opacity-100' : 'pointer-events-none scale-90 opacity-0',
+                    isMobile ? 'size-8' : 'size-7',
+                  )}
+                  aria-label={t('inlineComment.actions.cancel')}
+                  onClick={handleCancelClick}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onTouchStart={(e) => e.stopPropagation()}
+                >
+                  <Icon name="close" className="size-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="top" sideOffset={6}>{t('inlineComment.actions.cancel')}</TooltipContent>
+            </Tooltip>
             <Button
               type="button"
               size={compactAttach ? 'icon' : isMobile ? 'sm' : 'xs'}

@@ -78,6 +78,7 @@ describe('generation jobs', () => {
       modelID: 'claude-haiku-4-5',
       source: 'config',
       inputCharBudget: 1_000_000,
+      inputTokenCap: null,
       structuredOutput: true,
     });
     getDiff.mockImplementation(async (_dir, options) => (options?.staged ? '' : PATCH));
@@ -114,6 +115,7 @@ describe('generation jobs', () => {
       variant: 'high',
       source: 'request',
       inputCharBudget: 1_000_000,
+      inputTokenCap: null,
       structuredOutput: true,
     });
     generateSmallModelText.mockResolvedValue({ text: RESPONSE });
@@ -191,6 +193,7 @@ describe('generation jobs', () => {
       modelID: 'deepseek-v4-flash',
       source: 'config',
       inputCharBudget: 1_000_000,
+      inputTokenCap: null,
       structuredOutput: true,
       outputTokens: 96_000,
       outputTokenLimit: 384_000,
@@ -212,6 +215,41 @@ describe('generation jobs', () => {
 
     expect(second.fromCache).toBe(true);
     expect(generateSmallModelText).not.toHaveBeenCalled();
+  });
+
+  // A name that is not UTF-8 shows in git's quotes, as a file literally named with them does.
+  it('sends each hunk with the key of its file, so two files shown under one name stay apart', async () => {
+    const patch = [String.raw`"a/\"bad\\200.ts\"" "b/\"bad\\200.ts\""`, String.raw`"a/bad\200.ts" "b/bad\200.ts"`]
+      .map((names) => `diff --git ${names}\n@@ -1 +1 @@\n-one\n+two\n`).join('');
+    getDiff.mockImplementation(async (_dir, options) => (options?.staged ? '' : patch));
+
+    const { hunks } = await getWalkthrough({ directory: '/repo', source: SOURCE });
+
+    expect(hunks.map(({ path, fileKey, legacyPath }) => [path, fileKey, legacyPath])).toEqual([
+      [String.raw`"bad\200.ts"`, String.raw`\"bad\\200.ts\"`, undefined],
+      [String.raw`"bad\200.ts"`, String.raw`bad\200.ts`, undefined],
+    ]);
+  });
+
+  it('offers the previous spelling only for an unchanged file identity', async () => {
+    const escaped = String.raw`caf\303\251.ts`;
+    const hunk = '@@ -1 +1 @@\n-one\n+two\n';
+    const ordinary = `diff --git "a/${escaped}" "b/${escaped}"\n${hunk}`;
+    const compare = async (patch) => {
+      getDiff.mockImplementation(async (_dir, options) => (options?.staged ? '' : patch));
+      const result = await getWalkthrough({ directory: '/repo', source: SOURCE });
+      return result.hunks[0]?.legacyPath;
+    };
+    expect(await compare(ordinary)).toBe(escaped);
+
+    const literal = String.raw`caf\\303\\251.ts`;
+    const modeOnly = `diff --git "a/${literal}" "b/${literal}"\nold mode 100644\nnew mode 100755\n`;
+    expect(await compare(ordinary + modeOnly)).toBeUndefined();
+
+    for (const operation of ['rename', 'copy']) {
+      const moved = `diff --git a/old.ts "b/${escaped}"\n${operation} from old.ts\n${operation} to "${escaped}"\n${hunk}`;
+      expect(await compare(moved)).toBeUndefined();
+    }
   });
 
   it('passes shallowly checked cache metadata through and keeps malformed anchor failures', async () => {
@@ -253,6 +291,7 @@ describe('generation jobs', () => {
       modelID: 'gpt-5.6',
       source: 'request',
       inputCharBudget: 1_000_000,
+      inputTokenCap: null,
       structuredOutput: true,
     };
     const sentPrompts = [];
@@ -408,6 +447,7 @@ describe('generation stages', () => {
       modelID: 'claude-haiku-4-5',
       source: 'config',
       inputCharBudget: 1_000_000,
+      inputTokenCap: null,
       structuredOutput: true,
     });
     getDiff.mockImplementation(async (_dir, options) => (options?.staged ? '' : PATCH));
@@ -455,6 +495,7 @@ describe('schema refusal memory', () => {
       modelID: 'deepseek-v4-flash',
       source: 'config',
       inputCharBudget: 1_000_000,
+      inputTokenCap: null,
       structuredOutput: null,
     });
     getDiff.mockImplementation(async (_dir, options) => (options?.staged ? '' : PATCH));
@@ -479,5 +520,75 @@ describe('schema refusal memory', () => {
     await generateWalkthrough({ directory: '/repo', source: SOURCE });
 
     expect(sentSchema).toEqual([true, false, false]);
+  });
+
+  it('does not take a diff the provider found too long for a refused schema', async () => {
+    const sentSchema = [];
+    let refuse = true;
+    generateSmallModelText.mockImplementation(async ({ responseSchema }) => {
+      sentSchema.push(Boolean(responseSchema));
+      if (refuse) throw Object.assign(new Error('refused'), { statusCode: 413, code: 'context-too-small' });
+      return { text: RESPONSE };
+    });
+    describeSmallModel.mockResolvedValue({
+      providerID: 'opencode-go', modelID: 'glm-5', source: 'config', inputCharBudget: 1_000_000, inputTokenCap: null, structuredOutput: null,
+    });
+
+    await expect(generateWalkthrough({ directory: '/repo', source: SOURCE })).rejects.toMatchObject({ statusCode: 409, code: 'context-too-small' });
+    refuse = false;
+    await generateWalkthrough({ directory: '/repo', source: SOURCE });
+    expect(sentSchema).toEqual([true, true]);
+  });
+
+  it('refuses a read of a diff past the token cap before anything is sent', async () => {
+    describeSmallModel.mockResolvedValue({
+      providerID: 'opencode-go', modelID: 'glm-5', source: 'config', inputCharBudget: 1_000_000, inputTokenCap: 100, structuredOutput: null,
+    });
+
+    const { readiness } = await getWalkthrough({ directory: '/repo', source: SOURCE });
+    expect(readiness).toMatchObject({ ready: false, reason: 'context-too-small' });
+    expect(readiness.availableChars).toBeLessThan(readiness.requiredChars);
+  });
+
+  it.each([
+    ['a rate limit', { reason: 'rate_limit', status: 429 }, [true]],
+    ['a rejected login', { reason: 'authentication', status: 401 }, [true]],
+    ['a content filter', { reason: 'content_filter', status: 400 }, [true]],
+    ['a request refused with and without the schema', { reason: 'invalid_request', status: 400 }, [true, false]],
+  ])('keeps the schema after %s', async (_case, failure, sentWhileFailing) => {
+    const sentSchema = [];
+    let failing = true;
+    generateSmallModelText.mockImplementation(async ({ responseSchema }) => {
+      sentSchema.push(Boolean(responseSchema));
+      if (failing) throw Object.assign(new Error('refused'), { _tag: 'ProviderRequestError', ...failure });
+      return { text: RESPONSE };
+    });
+    describeSmallModel.mockResolvedValue({
+      providerID: 'opencode-go', modelID: 'kimi-k3', source: 'config', inputCharBudget: 1_000_000, inputTokenCap: null, structuredOutput: null,
+    });
+
+    await expect(generateWalkthrough({ directory: '/repo', source: SOURCE })).rejects.toMatchObject(failure);
+    expect(sentSchema).toEqual(sentWhileFailing);
+    failing = false;
+    await generateWalkthrough({ directory: '/repo', source: SOURCE });
+    expect(sentSchema.at(-1)).toBe(true);
+  });
+
+  it('keeps the schema when the fallback answers nothing usable', async () => {
+    const sentSchema = [];
+    let text = '';
+    generateSmallModelText.mockImplementation(async ({ responseSchema }) => {
+      sentSchema.push(Boolean(responseSchema));
+      if (responseSchema && !text) throw Object.assign(new Error('no JSON'), { code: 'structured-output-unsupported' });
+      return { text };
+    });
+    describeSmallModel.mockResolvedValue({
+      providerID: 'opencode-go', modelID: 'mimo-v3', source: 'config', inputCharBudget: 1_000_000, inputTokenCap: null, structuredOutput: null,
+    });
+
+    await expect(generateWalkthrough({ directory: '/repo', source: SOURCE })).rejects.toMatchObject({ code: 'structured-output-unsupported' });
+    text = RESPONSE;
+    await generateWalkthrough({ directory: '/repo', source: SOURCE });
+    expect(sentSchema).toEqual([true, false, true]);
   });
 });

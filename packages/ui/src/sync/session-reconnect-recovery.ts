@@ -1,6 +1,7 @@
 import type { StoreApi } from "zustand"
 import { type SessionMaterializationReason } from "./event-reducer"
 import { ChildStoreManager, type DirectoryStore } from "./child-store"
+import { runBackgroundNetworkTask } from "@/lib/background-network"
 import { retry } from "./retry"
 import { hasPromptInFlight } from "./prompts-in-flight"
 import { stripSessionDiffSnapshots } from "./sanitize"
@@ -8,17 +9,39 @@ import { upsertSessionRecord } from "./session-records"
 import { syncDebug } from "./debug"
 import { opencodeClient } from "@/lib/opencode/client"
 import { resolveGlobalSessionDirectory, useGlobalSessionsStore } from "@/stores/useGlobalSessionsStore"
-import { isSpaceDirectory } from "@/lib/spaces/space-route"
+import { isDirectoryOffline } from "@/lib/locations/liveness"
+import { upstreamKeyOf, upstreamRootDirectory, type UpstreamKey } from "@/lib/locations/location"
 import { applyGlobalSessionStatusEvents, buildActiveListReconcileEvents, watchGlobalSessionStatusWrites } from "./global-session-status"
 import { getRuntimeKey } from "@/lib/runtime-switch"
-import { getImperativeSessionMessageLoader } from "./session-message-loader"
+import { getImperativeSessionMessageLoader, type SessionMessageLoader } from "./session-message-loader"
 import { type EventRoutingIndex, setIndexedSessionDirectory, setIndexedSessionMessages, ingestDirectoryStateIntoRoutingIndex } from "./event-routing-index"
-import { getActiveSessionCandidateIds, resyncDirectorySessionStatuses } from "./session-status-recovery"
+import { getActiveSessionCandidateIds, resyncDirectorySessionStatuses, retireStatusPolls } from "./session-status-recovery"
 import { markRecordedInterruptedTurn } from "./interrupted-turn-recovery"
 import { resyncBlockingRequestsForDirectory } from "./blocking-request-recovery"
+import { indexedBlockingRequestDirectories, indexedBlockingRequestSessionIds } from "./global-blocking-requests"
+import { getReconnectRequestSessionIds } from "./reconnect-recovery"
 import { isCatalogRuntimeCurrent } from "./sync-catalog-refresh"
+import { followUpstreamStream } from "./upstream-stream-follow"
+import type { UpstreamStream } from "./upstream-stream"
 
 const RECONNECT_MESSAGE_LIMIT = 30
+
+export const createUpstreamStreamHandler = (
+  runtimeKey: string,
+  childStores: ChildStoreManager,
+  messageLoader: SessionMessageLoader,
+  resync: (directory: string, reason: SessionMaterializationReason) => void,
+) => (stream: UpstreamStream): void => {
+  followUpstreamStream(stream, runtimeKey)
+  if (stream.status !== "gap" && !(stream.status === "connected" && stream.wasReady)) return
+  const owner: UpstreamKey = stream.kind === "node" ? `node:${stream.nodeId}` : `space:${stream.spaceId}`
+  retireStatusPolls(owner)
+  void reconcileActivityAfterGap(childStores, owner)
+  messageLoader.markHistoryStale(dir => upstreamKeyOf(dir) === owner)
+  for (const dir of childStores.children.keys()) {
+    if (upstreamKeyOf(dir) === owner) resync(dir, "stream-reconnect")
+  }
+}
 
 export async function resyncDirectoryAfterReconnect(
   directory: string,
@@ -30,10 +53,13 @@ export async function resyncDirectoryAfterReconnect(
   if (isStale()) return
   const current = store.getState()
   const candidateSessionIds = getActiveSessionCandidateIds(directory, current)
-  if (candidateSessionIds.length === 0) return true
+  const requestSessionIds = isDirectoryOffline(directory)
+    ? candidateSessionIds
+    : getReconnectRequestSessionIds(current, candidateSessionIds, indexedBlockingRequestSessionIds(directory))
+  if (requestSessionIds.length === 0) return true
 
-  const statuses = await resyncDirectorySessionStatuses(directory, store, candidateSessionIds, "authoritative", isStale)
-  let succeeded = statuses !== null
+  let succeeded = candidateSessionIds.length === 0
+    || await resyncDirectorySessionStatuses(directory, store, candidateSessionIds, "authoritative", isStale) !== null
   if (isStale()) return
 
   if (reason !== "stream-replayed") await Promise.all(candidateSessionIds.map(async (sessionId) => {
@@ -69,30 +95,46 @@ export async function resyncDirectoryAfterReconnect(
   }))
 
   if (isStale()) return
-  const blockingRequestsSucceeded = await resyncBlockingRequestsForDirectory(directory, store, candidateSessionIds)
+  const blockingRequestsSucceeded = await resyncBlockingRequestsForDirectory(directory, store, requestSessionIds)
 
   if (isStale()) return
   ingestDirectoryStateIntoRoutingIndex(routingIndex, directory, store.getState())
   return succeeded && blockingRequestsSucceeded
 }
 
-export async function reconcileActivityAfterGap(childStores: ChildStoreManager): Promise<void> {
+export function recoverDirectoriesAfterGap(childStores: ChildStoreManager, resync: (directory: string) => void): void {
+  for (const directory of indexedBlockingRequestDirectories()) childStores.ensureChild(directory, { bootstrap: false })
+  for (const directory of childStores.children.keys()) resync(directory)
+  void reconcileActivityAfterGap(childStores)
+}
+
+export async function reconcileActivityAfterGap(childStores: ChildStoreManager, owner: UpstreamKey = "host"): Promise<void> {
   const runtime = { key: getRuntimeKey(), sdk: opencodeClient.getSdkClient() }
   const writes = watchGlobalSessionStatusWrites()
   try {
-    const active = await opencodeClient.getActiveSessionStatuses()
+    const active = await opencodeClient.getActiveSessionStatuses(upstreamRootDirectory(owner))
     if (!active || !isCatalogRuntimeCurrent(runtime)) return
     const activeSessionIds = new Set(Object.keys(active))
     const events = buildActiveListReconcileEvents(activeSessionIds, {
       skip: (sessionId) => writes.touched.has(sessionId) || hasPromptInFlight(sessionId),
-      covers: (directory) => !isSpaceDirectory(directory),
+      covers: (directory) => upstreamKeyOf(directory) === owner,
       resolveDirectory: (sessionId) => {
         const session = useGlobalSessionsStore.getState().entityById.get(sessionId)
         return session ? resolveGlobalSessionDirectory(session) : null
       },
     })
     for (const [directory, payloads] of events) applyGlobalSessionStatusEvents(directory, payloads)
-    childStores.refreshStaleDirectoriesWithActiveSessions(activeSessionIds)
+    if (owner !== "host") return
+    const refreshing = childStores.refreshStaleDirectoriesWithActiveSessions(activeSessionIds)
+    await Promise.all([...childStores.children].map(async ([directory, store]) => {
+      if (refreshing.has(directory) || store.getState().status !== "complete") return
+      const recovering = new Set(getActiveSessionCandidateIds(directory, store.getState()))
+      const sessionIds = store.getState().session
+        .map((session) => session.id)
+        .filter((sessionId) => activeSessionIds.has(sessionId) && !recovering.has(sessionId))
+      if (sessionIds.length === 0) return
+      await runBackgroundNetworkTask(() => resyncBlockingRequestsForDirectory(directory, store, sessionIds), "active-session")
+    }))
   } finally {
     writes.stop()
   }

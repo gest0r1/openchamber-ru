@@ -1,23 +1,28 @@
+import { cloneSubmoduleCheckout } from './submodule-checkout-clone.js';
+import { resolveHydrationSource } from './hydration-source.js';
 import { isGitString as isString } from './input-guards.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { createGitCredentialBroker, GIT_CREDENTIAL_NONCE_ENV } from './credential-broker.js';
-import { helperShellCommand } from './helper-launch.js';
 import { gitLfsCredentialEndpointAliases, normalizeGitRemoteEndpoint, parseGitCredentialReference } from './credential-resolver.js';
+import { applyManagedSshKey, managedBaseConfigArgs, managedConfigKeysArgs, managedEnvironment, managedHttpsConfigArgs, managedTransferConfig } from './managed-transport.js';
 import { createNetworkOperationPlanner, isChangeReviewRemote } from './network-operation-plan.js';
-import { createNetworkOperationRegistry, expectedHydrationStatus } from './network-operation-registry.js';
+import { createNetworkOperationRegistry, expectedHydrationStatus, isSafeDisplayEndpoint } from './network-operation-registry.js';
 import { createGitRedactor, redactGitText } from './redaction.js';
-import { SUBMODULE_DISCOVERY_LIMITS } from './submodule-discovery.js';
-import { createLfsFileScanner, discoverLfs, scanLfsPushObjects, resolveLfsPushConfig, LFS_DISCOVERY_LIMITS, SAFE_FILTERS } from './lfs-discovery.js';
-import { hydrationError, hydrationFailure, parseHydrationSubmodules, resolveHydrationSubmodule } from './hydration-results.js';
+import { createGitlinksStream, SUBMODULE_DISCOVERY_LIMITS } from './submodule-discovery.js';
+import { scanLfsPublication } from './lfs-publication-scan.js';
+import { createLfsFileScanner, discoverLfs, resolveLfsPushConfig, LFS_CLIENT_MISSING_ERROR, LFS_DISCOVERY_LIMITS, SAFE_FILTERS } from './lfs-discovery.js';
+import { checkoutAuxiliaryOf, hydrationError, hydrationFailure, parseHydrationSubmodules, resolveHydrationSubmodule, withDerivedFromRemote } from './hydration-results.js';
 import { fingerprintRemoteUrl, redactRemoteUrl } from '../source-control/url-redaction.js';
 import { birthtimeHoldsStill } from './directory-birthtime.js';
-import type { ChildProcess } from 'node:child_process';
+import { normalizeGitOutputPath } from './output-path.js';
+import { GIT_COMMON_DIR_ARGS } from './worktree-type.js';
+import { readWorktreeRecords } from './worktree-registry.js';
+import { directoryReachability } from '../directory-reachability/index.js';
+import { spawnGit, type GitProcess, type StartGit } from '../git-process/index.js';
 import type { Stats } from 'node:fs';
 import type { BinaryLike } from 'node:crypto';
 import type { LfsEndpoint, LfsObjectEntry } from './lfs-discovery.js';
@@ -131,26 +136,11 @@ const hookAction = (action: Awaited<ReturnType<CheckoutTrustInput['inspect']>>['
 };
 
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
+const SUBMODULE_REFERENCE_LOOKUP_MS = 1_000;
+const SUBMODULE_REFERENCE_WORKTREE_LIMIT = 16;
 const CLEANUP_TIMEOUT_MS = 5_000;
 const DEFAULT_OUTPUT_BYTES = 64 * 1024;
-const SSH_WRAPPER_PATH = fileURLToPath(new URL('./ssh-wrapper.js', import.meta.url));
-
-export const managedSshCommand = (privateKeyPath: string) =>
-  `OPENCHAMBER_GIT_SSH_KEY=${shellQuote(privateKeyPath)} ${helperShellCommand(SSH_WRAPPER_PATH)}`;
-const MANAGED_ENV_NAMES = new Set([
-  'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE', 'GIT_CONFIG_COUNT',
-  'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM',
-  'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT',
-  'GIT_PROXY_COMMAND', 'SSH_AUTH_SOCK', 'OPENCHAMBER_GIT_SSH_KEY', 'OPENCHAMBER_GIT_SSH_PASSPHRASE',
-  'OPENCHAMBER_GIT_SSH_EXECUTABLE',
-  'GIT_SSL_CERT', 'GIT_SSL_KEY', 'GIT_SSL_CAINFO', 'GIT_SSL_CAPATH',
-  'GIT_SSL_CIPHER_LIST', 'GIT_SSL_VERSION', 'GIT_SSL_NO_VERIFY',
-  'GIT_SSL_CERT_PASSWORD_PROTECTED', 'CURL_CA_BUNDLE', 'SSL_CERT_FILE',
-  'SSL_CERT_DIR', 'SSLKEYLOGFILE', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
-  'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NETRC',
-]);
 const SHA_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
-const GITLINK_PATTERN = /^160000 commit ([0-9a-f]{40}(?:[0-9a-f]{24})?)(?: +-\t|\t)([^]+)$/;
 const INDEX_FILE_MODES = new Set(['100644', '100755', '120000', '160000']);
 const LINE_ENDING_CONFIG_PATTERN = 'core\\.(autocrlf|eol|safecrlf|attributesfile)';
 
@@ -217,35 +207,6 @@ const createIndexFilesStream = (scanner: ReturnType<typeof createLfsFileScanner>
     },
   });
 };
-const createGitlinksStream = () => {
-  let remainder: Buffer = Buffer.alloc(0);
-  let output = '';
-  return Object.freeze({
-    write(chunk: Buffer) {
-      const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      remainder = remainder.length ? Buffer.concat([remainder, input]) : input;
-      for (let separator; (separator = remainder.indexOf(0)) >= 0;) {
-        const record = remainder.subarray(0, separator).toString('utf8');
-        remainder = remainder.subarray(separator + 1);
-        if (record.includes('\ufffd')) throw operationError('INVALID_REQUEST', 'Tree listing is not valid UTF-8', 409);
-        const match = record.match(GITLINK_PATTERN);
-        if (!match) continue;
-        const entry = `${record}\0`;
-        if (Buffer.byteLength(output) + Buffer.byteLength(entry) > SUBMODULE_DISCOVERY_LIMITS.maxGitlinkBytes) {
-          throw operationError('SUBMODULE_DISCOVERY_LIMIT_EXCEEDED', 'Submodule gitlink listing exceeds its byte limit', 409);
-        }
-        output += entry;
-      }
-      if (remainder.length > SUBMODULE_DISCOVERY_LIMITS.maxGitlinkBytes) {
-        throw operationError('SUBMODULE_DISCOVERY_LIMIT_EXCEEDED', 'Tree listing record exceeds its byte limit', 409);
-      }
-    },
-    complete() {
-      if (remainder.length) throw operationError('INVALID_REQUEST', 'Tree listing is incomplete', 409);
-      return output;
-    },
-  });
-};
 const singleRefFetchRefspec = (sourceRef: string, destinationRef: string) => (
   `${destinationRef.startsWith('refs/remotes/') ? '+' : ''}${sourceRef}:${destinationRef}`
 );
@@ -265,28 +226,10 @@ const sameLstat = (stats: Stats, snapshot: LstatSnapshot) => stats
   && stats.size === snapshot.size
   && stats.mtimeMs === snapshot.mtimeMs
   && stats.ctimeMs === snapshot.ctimeMs;
-const shellQuote = (value: string) => `'${String(value).replace(/'/g, `'\\''`)}'`;
 const contentDigest = (value: BinaryLike) => crypto.createHash('sha256').update(value).digest('base64url');
 const publicTransportForContributor = () => ({
   mode: 'managed', verification: { status: 'verified', method: 'credential' },
 });
-
-const managedEnvironment = (source: NodeJS.ProcessEnv, platform: NodeJS.Platform) => {
-  const result = { ...source };
-  for (const name of Object.keys(result)) {
-    const normalized = platform === 'win32' ? name.toUpperCase() : name;
-    if (MANAGED_ENV_NAMES.has(normalized)
-      || /^GIT_CONFIG_(?:KEY|VALUE)_/.test(normalized)
-      || /^GIT_TRACE(?:2)?(?:_|$)/.test(normalized)
-      || normalized === 'GIT_CURL_VERBOSE'
-      || normalized === 'GIT_REDIRECT_STDERR'
-      || /^CURL_/.test(normalized)) delete result[name];
-  }
-  result.GIT_TERMINAL_PROMPT = '0';
-  result.GIT_CONFIG_NOSYSTEM = '1';
-  result.GIT_CONFIG_GLOBAL = platform === 'win32' ? 'NUL' : '/dev/null';
-  return result;
-};
 
 const TRUSTED_DIRECTORIES_READ_TIMEOUT_MS = 5_000;
 const gitConfigValue = (value: string) => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
@@ -294,14 +237,14 @@ const gitConfigValue = (value: string) => `"${value.replace(/\\/g, '\\\\').repla
 export const createTrustedDirectoriesConfig = ({
   gitBinary = 'git',
   inheritedEnv = process.env,
-  spawnImpl = spawn,
+  spawnImpl = spawnGit,
   fsImpl = fs,
   pathImpl = path,
   tmpdir = os.tmpdir,
 }: TrustedDirectoriesOptions = {}) => {
   let directory: string | null = null;
   const readValues = () => new Promise<string[]>((resolve) => {
-    let child: ReturnType<typeof spawn> & { stdout: NonNullable<ChildProcess['stdout']> };
+    let child: GitProcess;
     try {
       child = spawnImpl(gitBinary, ['config', '--null', '--includes', '--get-all', 'safe.directory'], {
         cwd: tmpdir(), env: { ...inheritedEnv }, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
@@ -313,7 +256,7 @@ export const createTrustedDirectoriesConfig = ({
     const chunks: Buffer[] = [];
     const timer = setTimeout(() => child.kill(), TRUSTED_DIRECTORIES_READ_TIMEOUT_MS);
     timer.unref?.();
-    child.stdout.on('data', (chunk) => chunks.push(chunk));
+    child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
     child.once('error', () => {
       clearTimeout(timer);
       resolve([]);
@@ -346,72 +289,33 @@ export const createTrustedDirectoriesConfig = ({
   };
 };
 
-const HTTP_CONFIG_RESETS = new Map([
-  ['proxy', ''],
-  ['sslverify', 'true'],
-  ['sslcainfo', ''],
-  ['sslcapath', ''],
-  ['sslcert', ''],
-  ['sslcerttype', ''],
-  ['sslcertpasswordprotected', 'false'],
-  ['sslkey', ''],
-  ['sslkeytype', ''],
-  ['extraheader', ''],
-  ['cookiefile', ''],
-  ['savecookies', 'false'],
-  ['followredirects', 'false'],
-  ['emptyauth', 'false'],
-  ['delegation', 'none'],
-  ['sslautoclientcert', 'false'],
-]);
-const CREDENTIAL_CONFIG_RESETS = new Map([
-  ['helper', ''],
-  ['askpass', ''],
-  ['username', ''],
-  ['interactive', 'false'],
-  ['usehttppath', 'false'],
-]);
-const configResetValue = (key: string) => {
-  const normalized = key.toLowerCase();
-  const suffix = normalized.slice(normalized.lastIndexOf('.') + 1);
-  if (normalized.startsWith('http.')) return HTTP_CONFIG_RESETS.get(suffix);
-  if (normalized.startsWith('credential.')) return CREDENTIAL_CONFIG_RESETS.get(suffix);
-  return undefined;
-};
-
-const terminateProcessTree = (child: ChildProcess, { platform, spawnImpl, escalationMs }: {
-  platform: NodeJS.Platform; spawnImpl: typeof spawn; escalationMs: number;
+const terminateProcessTree = (child: GitProcess, options: {
+  platform: NodeJS.Platform; spawnImpl: StartGit; escalationMs: number;
 }) => {
   if (!child || child.exitCode !== null || child.signalCode) return;
-  try {
-    if (platform === 'win32' && Number.isInteger(child.pid)) {
-      const killer = spawnImpl('taskkill', ['/pid', String(child.pid), '/t'], {
-        shell: false, windowsHide: true, stdio: 'ignore',
-      });
-      killer.unref?.();
-    } else if (Number.isInteger(child.pid)) {
-      try { process.kill(-occupied(child.pid), 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch { void 0; } }
-    } else {
-      try { child.kill('SIGTERM'); } catch { void 0; }
-    }
-  } catch { void 0; }
-  const timer = setTimeout(() => {
-    if (child.exitCode !== null || child.signalCode) return;
+  const { platform, spawnImpl, escalationMs } = options;
+  const pid = child.pid;
+  if (pid === undefined || !Number.isInteger(pid)) {
+    child.once('spawn', () => terminateProcessTree(child, options));
+    return;
+  }
+  const signalTree = (force: boolean) => {
     try {
-      if (platform === 'win32' && Number.isInteger(child.pid)) {
-        const killer = spawnImpl('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
+      if (platform === 'win32') {
+        spawnImpl('taskkill', ['/pid', String(pid), '/t', ...(force ? ['/f'] : [])], {
           shell: false, windowsHide: true, stdio: 'ignore',
-        });
-        killer.unref?.();
-      } else if (Number.isInteger(child.pid)) {
-        try { process.kill(-occupied(child.pid), 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { void 0; } }
-      } else {
-        try { child.kill('SIGKILL'); } catch { void 0; }
+        }).unref?.();
+        return;
       }
+      try { process.kill(-pid, force ? 'SIGKILL' : 'SIGTERM'); } catch { child.kill(force ? 'SIGKILL' : 'SIGTERM'); }
     } catch { void 0; }
+  };
+  signalTree(false);
+  const timer = setTimeout(() => {
+    if (child.exitCode === null && !child.signalCode) signalTree(true);
   }, escalationMs);
   timer.unref?.();
-  child.once?.('close', () => clearTimeout(timer));
+  child.once('close', () => clearTimeout(timer));
 };
 
 const appendBounded = (chunks: Buffer[], chunk: Buffer, state: { bytes: number }, limit: number) => {
@@ -493,7 +397,7 @@ export function createNetworkOperations({
   validateGitTransportContext,
   validateManagedSshCredential,
   resolveSourceControlAccount,
-  sourceControlProviders,
+  sourceControlProviders, listConfirmedHttpOrigins,
   contributorProvenance,
   resolveRef,
   resolveSymbolicRef,
@@ -502,7 +406,7 @@ export function createNetworkOperations({
   runtimeIdentity,
   credentialBroker,
   registry,
-  spawnImpl = spawn,
+  spawnImpl = spawnGit,
   fsImpl = fs,
   pathImpl = path,
   gitBinary = 'git',
@@ -537,7 +441,7 @@ export function createNetworkOperations({
     return env;
   };
 
-  const cancelChild = (child: ChildProcess) => terminateProcessTree(child, { platform, spawnImpl, escalationMs });
+  const cancelChild = (child: GitProcess) => terminateProcessTree(child, { platform, spawnImpl, escalationMs });
   const registryOptions = { cancelChild, store: operationStore };
   const operationRegistry = registry ?? createNetworkOperationRegistry(registryOptions);
   if (auditStore && (!(auditStore.plan instanceof Function)
@@ -702,7 +606,7 @@ export function createNetworkOperations({
   const enumerateManagedConfigKeysImpl = enumerateManagedConfigKeys ?? (async (plan: TransportPlan, controls: ExecutionControls, deadline: number, env: NodeJS.ProcessEnv) => {
     const result = await run({
       cwd: plan.directory ?? pathImpl.dirname(occupied(plan.destination)),
-      args: ['config', '--includes', '--name-only', '--get-regexp', plan.transportMode === 'anonymous' ? '^(http|credential|url)\\.' : '^(http|credential)\\.'],
+      args: managedConfigKeysArgs(),
       requireCompleteOutput: true,
       env,
       controls,
@@ -744,7 +648,7 @@ export function createNetworkOperations({
     validateGitTransportContext,
     validateManagedSshCredential,
     resolveSourceControlAccount,
-    sourceControlProviders,
+    sourceControlProviders, listConfirmedHttpOrigins,
     contributorProvenance,
     resolveRef: resolveRefImpl,
     resolveSymbolicRef: resolveSymbolicRefImpl,
@@ -885,23 +789,28 @@ export function createNetworkOperations({
     return false;
   });
 
+  const transferConfig = async (plan: TransportPlan, protocol: string, controls: ExecutionControls, deadline: number) => managedTransferConfig(
+    await managedGitEnvironment(), protocol, platform, (env) => awaitPhase(() => enumerateManagedConfigKeysImpl(plan, controls, deadline, env), controls, deadline));
+
   const transport = async (plan: TransportPlan, controls: ExecutionControls, deadline: number): Promise<LeasedTransportContext> => {
     const anonymous = plan.transportMode === 'anonymous';
     if (anonymous && (plan.credentialId !== undefined || !['fetch', 'pull', 'clone'].includes(plan.target.operation))) {
       throw operationError('INVALID_REQUEST', 'Anonymous Git transport is read-only and credential-free', 400);
     }
-    if (anonymous && normalizeGitRemoteEndpoint(plan.rawEndpoint).protocol !== 'https') {
-      throw operationError('RUNTIME_UNSUPPORTED', 'Anonymous Git transport requires HTTPS', 501);
-    }
     if (plan.transportMode === 'system') return {
       env: { ...inheritedEnv }, configArgs: [], revoke: async () => {}, secrets: [],
     };
+    const endpoint = normalizeGitRemoteEndpoint(occupied(plan.rawEndpoint));
+    if (anonymous && endpoint.protocol !== 'https') {
+      throw operationError('RUNTIME_UNSUPPORTED', 'Anonymous Git transport requires HTTPS', 501);
+    }
+    const { env, configuredKeys } = await transferConfig(plan, endpoint.protocol, controls, deadline);
     let credential: Extract<Awaited<ReturnType<NonNullable<NetworkOperationsOptions['credentialResolver']>['resolve']>>, { mode: 'managed' }> | undefined;
     try {
       if (!anonymous) credential = managedCredential(await awaitPhase(() => occupied(credentialResolver).resolve({
         mode: 'managed',
         credentialId: plan.credentialId,
-        endpoint: normalizeGitRemoteEndpoint(occupied(plan.rawEndpoint)),
+        endpoint,
         operationId: plan.operationId,
         deadline,
         controls,
@@ -911,68 +820,22 @@ export function createNetworkOperations({
       if (error?.cancelled || error?.timedOut || error?.code === 'CANCELLED' || error?.code === 'TIMEOUT') throw cause;
       throw operationError('AUTHENTICATION_REQUIRED', 'Managed Git credential is unavailable', 409);
     }
-    const env = await managedGitEnvironment();
-    if (anonymous || occupied(credential).transport === 'https') {
-      for (const name of Object.keys(env)) {
-        if (['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'HOMEDRIVE', 'HOMEPATH'].includes(name.toUpperCase())) delete env[name];
-      }
-      env.HOME = env.USERPROFILE = env.XDG_CONFIG_HOME = platform === 'win32' ? 'NUL' : '/dev/null';
-    }
     if (anonymous) {
-      env.GIT_ALLOW_PROTOCOL = 'https';
       env.GIT_NO_LAZY_FETCH = '1';
       env.GIT_LFS_SKIP_SMUDGE = '1';
     }
-    const configArgs = [
-      '-c', 'core.askPass=',
-      '-c', 'credential.helper=',
-      '-c', 'http.followRedirects=false',
-      '-c', `core.hooksPath=${platform === 'win32' ? 'NUL' : '/dev/null'}`,
-    ];
+    const configArgs = managedBaseConfigArgs(platform);
     if (anonymous || occupied(credential).transport === 'https') {
-      const configuredKeys = await awaitPhase(
-        () => enumerateManagedConfigKeysImpl(plan, controls, deadline, env), controls, deadline,
-      );
-      if (anonymous && configuredKeys.some((key) => /^url\./i.test(key))) {
-        throw operationError('RUNTIME_UNSUPPORTED', 'Anonymous transport does not support repository URL rewrites', 501);
-      }
       if (isContributorTransport(plan)) await revalidateContributorSource(plan, controls, deadline);
       else if (plan.target.operation !== 'clone') await revalidate(existingTransport(plan), controls, deadline);
-      const endpointHttpConfig = `http.${plan.rawEndpoint}`;
-      configArgs.push(
-        '-c', 'http.proxy=',
-        '-c', 'http.sslVerify=true',
-        '-c', 'http.extraHeader=',
-        '-c', 'http.cookieFile=',
-        '-c', 'http.saveCookies=false',
-        '-c', 'http.emptyAuth=false',
-        '-c', 'http.delegation=none',
-        '-c', 'http.sslAutoClientCert=false',
-        '-c', 'credential.username=',
-        '-c', 'credential.interactive=false',
-        '-c', 'submodule.recurse=false',
-        '-c', 'fetch.recurseSubmodules=false',
-        '-c', `${endpointHttpConfig}.proxy=`,
-        '-c', `${endpointHttpConfig}.sslVerify=true`,
-        '-c', `${endpointHttpConfig}.followRedirects=false`,
-        '-c', `${endpointHttpConfig}.extraHeader=`,
-        '-c', `${endpointHttpConfig}.cookieFile=`,
-        '-c', `${endpointHttpConfig}.saveCookies=false`,
-        '-c', `${endpointHttpConfig}.emptyAuth=false`,
-        '-c', `${endpointHttpConfig}.delegation=none`,
-        '-c', `${endpointHttpConfig}.sslAutoClientCert=false`,
-      );
-      for (const key of configuredKeys) {
-        const reset = configResetValue(key);
-        if (reset !== undefined) configArgs.push('-c', `${key}=${reset}`);
-      }
+      configArgs.push(...managedHttpsConfigArgs(occupied(plan.rawEndpoint), configuredKeys));
       if (anonymous) return { env, configArgs, revoke: async () => true, secrets: [] };
       const httpsCredential = requireHttpsCredential(credential);
       await awaitPhase(startBroker, controls, deadline);
       const lease = occupied(credentialBroker).issue({
         operationId: plan.operationId,
         credential: httpsCredential,
-        endpointAliases: plan.auxiliaryKind === 'lfs' ? gitLfsCredentialEndpointAliases(httpsCredential.allowedEndpoint) : [],
+        endpointAliases: plan.auxiliaryKind === 'lfs' ? gitLfsCredentialEndpointAliases(httpsCredential.allowedEndpoint, plan.lfsDerivedFromRemote) : [],
       });
       if (httpsCredential.actor) controls.updateTransportMetadata(httpsCredential.actor, plan.transportRole);
       configArgs.push(...lease.gitConfigArgs);
@@ -988,10 +851,7 @@ export function createNetworkOperations({
       throw operationError('AUTHENTICATION_REQUIRED', 'Managed Git credential is unavailable', 409);
     }
     const sshCredential = requireSshCredential(credential);
-    env.OPENCHAMBER_GIT_SSH_KEY = sshCredential.key.privateKeyPath;
-    Object.assign(env, sshCredential.key.askpassEnv);
-    env.GIT_SSH_COMMAND = helperShellCommand(SSH_WRAPPER_PATH);
-    env.GIT_SSH_VARIANT = 'ssh';
+    const secrets = applyManagedSshKey(env, sshCredential.key);
     controls.updateTransportMetadata({ fingerprint: sshCredential.key.fingerprint }, plan.transportRole);
     return {
       env,
@@ -999,8 +859,7 @@ export function createNetworkOperations({
       revoke: async () => {
         try { return sshCredential.key.cleanup ? await sshCredential.key.cleanup() : true; } catch { return false; }
       },
-      secrets: [sshCredential.key.sourcePath, sshCredential.key.privateKeyPath,
-        ...(sshCredential.key.askpassEnv ? [sshCredential.key.askpassEnv.OPENCHAMBER_GIT_SSH_PASSPHRASE] : [])],
+      secrets,
     };
   };
 
@@ -1050,18 +909,18 @@ export function createNetworkOperations({
     throw operationError(transportFailureCode(detail), detail, 500, result);
   };
 
-  const refuseRemoteDefaultBranch = async (plan: ExistingPlan, controls: ExecutionControls, deadline: number) => {
+  const lsRemote = async (plan: ExistingPlan, controls: ExecutionControls, deadline: number, args: string[], patterns: string[] = []) => {
     const probe = await transport(plan, controls, deadline);
-    let output;
     try {
-      output = await commandResult(plan, controls, ['ls-remote', '--symref', '--', occupied(plan.rawEndpoint), 'HEAD'], probe, deadline);
+      return String((await commandResult(plan, controls, ['ls-remote', ...args, '--', occupied(plan.rawEndpoint), ...patterns], probe, deadline)).stdout);
     } finally {
       if (await safeRevoke(probe, plan.operationId)) rethrow(operationError('UNKNOWN', 'Git credential cleanup failed', 500));
     }
-    const defaultRef = /^ref: (\S+)\tHEAD$/m.exec(String(output.stdout))?.[1];
-    if (defaultRef === plan.target.destinationRef) {
-      throw operationError('INVALID_REQUEST', "The remote's default branch can't be deleted", 409);
-    }
+  };
+
+  const refuseRemoteDefaultBranch = async (plan: ExistingPlan, controls: ExecutionControls, deadline: number) => {
+    const defaultRef = /^ref: (\S+)\tHEAD$/m.exec(await lsRemote(plan, controls, deadline, ['--symref'], ['HEAD']))?.[1];
+    if (defaultRef === plan.target.destinationRef) throw operationError('INVALID_REQUEST', "The remote's default branch can't be deleted", 409);
   };
 
   const localIntegrationContext = async (directory: string, controls: ExecutionControls, deadline: number) => {
@@ -1147,7 +1006,7 @@ export function createNetworkOperations({
     }
     return result.stdout;
   }
-  const currentAuxiliaryAuthority = async (hydrationPlan: Pick<HydrationPlan, 'auxiliaryGrants' | 'repositoryAuthority' | 'directory' | 'authorityDirectory' | 'parentRemoteName'>, kind: 'submodule' | 'lfs', rawEndpoint: string, controls: ExecutionControls | undefined, deadline: number): Promise<AuxiliaryAuthority> => {
+  const currentAuxiliaryAuthority = async (hydrationPlan: Pick<HydrationPlan, 'auxiliaryGrants' | 'repositoryAuthority' | 'directory' | 'authorityDirectory' | 'parentRemoteName'>, kind: 'submodule' | 'lfs', rawEndpoint: string, controls: ExecutionControls | undefined, deadline: number, derivedFromRemote?: string): Promise<AuxiliaryAuthority> => {
     const fingerprint = fingerprintRemoteUrl(rawEndpoint);
     const displayUrl = redactRemoteUrl(rawEndpoint);
     if (hydrationPlan.auxiliaryGrants) {
@@ -1162,26 +1021,25 @@ export function createNetworkOperations({
     const input: Parameters<NonNullable<NetworkOperationsOptions['validateGitAuxiliaryContext']>>[0] = {
       ...occupied(hydrationPlan.repositoryAuthority),
       directory: hydrationPlan.authorityDirectory ?? hydrationPlan.directory,
-      kind,
-      rawEndpoint,
+      kind, rawEndpoint,
     };
     if (hydrationPlan.parentRemoteName) input.parentRemote = hydrationPlan.parentRemoteName;
-    return await awaitPhase(() => validateGitAuxiliaryContext(input), controls, deadline);
+    return await awaitPhase(() => validateGitAuxiliaryContext(withDerivedFromRemote(input, derivedFromRemote)), controls, deadline);
   };
   const sameAuxiliaryAuthority = (left: AuxiliaryAuthority, right: AuxiliaryAuthority) => (left.endpoint ?? left.rawEndpoint) === (right.endpoint ?? right.rawEndpoint)
     && left.endpointFingerprint === right.endpointFingerprint
     && left.transportMode === right.transportMode
     && (left.credentialId ?? null) === (right.credentialId ?? null)
     && (left.transportRevision ?? null) === (right.transportRevision ?? null);
-  const auxiliaryTransport = async (hydrationPlan: HydrationPlan, kind: 'submodule' | 'lfs', rawEndpoint: string, controls: ExecutionControls, deadline: number, foundAfterPlanning = false) => {
+  const auxiliaryTransport = async (hydrationPlan: HydrationPlan, kind: 'submodule' | 'lfs', rawEndpoint: string, controls: ExecutionControls, deadline: number, foundAfterPlanning = false, lfsDerivedFromRemote?: string) => {
     const pinned = hydrationPlan.plannedAuxiliaryAuthorities?.find((candidate) => candidate.kind === kind
       && candidate.rawEndpoint === rawEndpoint);
     if (hydrationPlan.plannedAuxiliaryAuthorities && !pinned && !foundAfterPlanning) {
       throw operationError('GIT_AUXILIARY_AUTHORIZATION_REQUIRED', 'Git auxiliary endpoint authorization is required', 409);
     }
-    const authority = pinned ?? await currentAuxiliaryAuthority(hydrationPlan, kind, rawEndpoint, controls, deadline);
+    const authority = pinned ?? await currentAuxiliaryAuthority(hydrationPlan, kind, rawEndpoint, controls, deadline, lfsDerivedFromRemote);
     if (pinned) {
-      const current = await currentAuxiliaryAuthority(hydrationPlan, kind, rawEndpoint, controls, deadline);
+      const current = await currentAuxiliaryAuthority(hydrationPlan, kind, rawEndpoint, controls, deadline, lfsDerivedFromRemote);
       if (!sameAuxiliaryAuthority(authority, current)) {
         throw operationError('REMOTE_CHANGED', 'Git auxiliary endpoint grant changed', 409);
       }
@@ -1192,11 +1050,11 @@ export function createNetworkOperations({
       rawEndpoint,
       transportMode: authority.transportMode,
       credentialId: authority.credentialId,
-      auxiliaryKind: kind,
+      auxiliaryKind: kind, lfsDerivedFromRemote,
       target: { operation: 'clone' },
     };
     const context = await transport(auxiliaryPlan, { ...controls, updateTransportMetadata: () => {} }, deadline);
-    const current = await currentAuxiliaryAuthority(hydrationPlan, kind, rawEndpoint, controls, deadline);
+    const current = await currentAuxiliaryAuthority(hydrationPlan, kind, rawEndpoint, controls, deadline, lfsDerivedFromRemote);
     if (!sameAuxiliaryAuthority(authority, current)) {
       await safeRevoke(context, hydrationPlan.operationId);
       throw operationError('REMOTE_CHANGED', 'Git auxiliary endpoint grant changed', 409);
@@ -1204,9 +1062,9 @@ export function createNetworkOperations({
     return { authority, auxiliaryPlan, context, foundAfterPlanning };
   };
 
-  const auxiliaryTransfer = async (transfer: Awaited<ReturnType<typeof auxiliaryTransport>>, hydrationPlan: HydrationPlan, controls: ExecutionControls, args: string[], context: TransportContext, deadline: number) => {
+  const auxiliaryTransfer = async (transfer: Awaited<ReturnType<typeof auxiliaryTransport>>, hydrationPlan: HydrationPlan, controls: ExecutionControls, args: string[], context: TransportContext, deadline: number, { ownAudit = false }: { ownAudit?: boolean } = {}) => {
     const execute = () => commandResult(transfer.auxiliaryPlan, controls, args, context, deadline, { transfer: true });
-    if (!auditStore || !transfer.foundAfterPlanning) return execute();
+    if (!auditStore || !(transfer.foundAfterPlanning || ownAudit)) return execute();
     const { authority, auxiliaryPlan } = transfer;
     const endpointFingerprint = fingerprintRemoteUrl(auxiliaryPlan.rawEndpoint);
     const kind = auxiliaryPlan.auxiliaryKind;
@@ -1221,7 +1079,7 @@ export function createNetworkOperations({
     let failure: unknown;
     try {
       await awaitMutation(() => auditStore.start(recordId), controls, deadline);
-      const current = await currentAuxiliaryAuthority(hydrationPlan, kind, auxiliaryPlan.rawEndpoint, controls, deadline);
+      const current = await currentAuxiliaryAuthority(hydrationPlan, kind, auxiliaryPlan.rawEndpoint, controls, deadline, auxiliaryPlan.lfsDerivedFromRemote);
       if (!sameAuxiliaryAuthority(authority, current)) throw operationError('REMOTE_CHANGED', 'Git auxiliary endpoint grant changed', 409);
       return await execute();
     } catch (error) {
@@ -1251,7 +1109,7 @@ export function createNetworkOperations({
       let authority;
       try {
         authority = await currentAuxiliaryAuthority(
-          occupied(isHydrationPlan(plans.internalPlan) ? plans.internalPlan : undefined), transfer.kind, transfer.rawEndpoint, undefined, deadline,
+          occupied(isHydrationPlan(plans.internalPlan) ? plans.internalPlan : undefined), transfer.kind, transfer.rawEndpoint, undefined, deadline, transfer.derivedFromRemote,
         );
       } catch (cause) {
         if (errorFields(cause)?.code === 'GIT_AUXILIARY_AUTHORIZATION_REQUIRED') continue;
@@ -1379,7 +1237,7 @@ export function createNetworkOperations({
         lfsBinaryAvailable: Boolean(binaryResult.trim()),
       });
       if (discovery.needed) {
-        requirements.push({
+        requirements.push(withDerivedFromRemote({
           kind: 'lfs',
           path: '.',
           rawEndpoint: resolvedLfsEndpoint(discovery.endpoint).candidate.endpoint,
@@ -1388,7 +1246,7 @@ export function createNetworkOperations({
             displayUrl: redactRemoteUrl(resolvedLfsEndpoint(discovery.endpoint).candidate.endpoint),
             fingerprint: fingerprintRemoteUrl(resolvedLfsEndpoint(discovery.endpoint).candidate.endpoint),
           },
-        });
+        }, resolvedLfsEndpoint(discovery.endpoint).source === 'git-remote' ? parentEndpoint : undefined));
       }
     }
     const currentHead = (await localGit(directory, ['rev-parse', '--verify', 'HEAD'], controls, deadline)).trim().toLowerCase();
@@ -1417,9 +1275,9 @@ export function createNetworkOperations({
           throw operationError('INVALID_REQUEST', 'Checkout hydration requirement limit exceeded', 400);
         }
         const path = prefix && requirement.path !== '.' ? `${prefix}/${requirement.path}` : prefix || requirement.path;
-        const { rawEndpoint, transferReady = true, ...publicRequirement } = requirement;
+        const { rawEndpoint, transferReady = true, derivedFromRemote, ...publicRequirement } = requirement;
         requirements.push({ ...publicRequirement, path });
-        if (transferReady) transfers.push({ ...publicRequirement, path, rawEndpoint });
+        if (transferReady) transfers.push(withDerivedFromRemote({ ...publicRequirement, path, rawEndpoint }, derivedFromRemote));
       }
       for (const child of inspection.children) {
         const resultPath = prefix ? `${prefix}/${child.path}` : child.path;
@@ -1472,6 +1330,50 @@ export function createNetworkOperations({
     const diagnostics: HydrationPart[] = [];
     let moduleCount = 0;
     const childPlan = (directory: string) => ({ ...hydrationPlan, directory, authorityDirectory: hydrationPlan.directory });
+    const commonDirectories = new Map<string, Promise<string | null>>();
+    const commonDirectoryOf = (directory: string, lookupDeadline: number) => {
+      let pending = commonDirectories.get(directory);
+      if (!pending) {
+        pending = localGit(directory, GIT_COMMON_DIR_ARGS, controls, lookupDeadline).then((output) => {
+          const answer = normalizeGitOutputPath(output.replace(/^--path-format=absolute\r?\n/, '').replace(/\r?\n$/, ''), platform);
+          if (!answer) return null;
+          return pathImpl.isAbsolute(answer) ? answer : pathImpl.resolve(directory, answer);
+        }, () => null);
+        commonDirectories.set(directory, pending);
+      }
+      return pending;
+    };
+    let superprojectRoots: Promise<string[]> | null = null;
+    const superprojectWorktrees = (lookupDeadline: number) => {
+      superprojectRoots ??= (async () => {
+        const common = await commonDirectoryOf(hydrationPlan.directory, lookupDeadline);
+        if (!common) return [];
+        const roots = pathImpl.basename(common) === '.git' ? [pathImpl.dirname(common)] : [];
+        const records = await awaitPhase(() => readWorktreeRecords(common, {
+          skipOffline: true, limit: SUBMODULE_REFERENCE_WORKTREE_LIMIT,
+        }), controls, lookupDeadline).catch(() => []);
+        return [...new Set([...roots, ...records.map(({ worktree }) => worktree)])]
+          .filter((root) => root !== hydrationPlan.directory);
+      })();
+      return superprojectRoots;
+    };
+    const existingSubmoduleStore = async (directory: string, name: string, resultPath: string) => {
+      const lookupDeadline = Math.min(deadline, Date.now() + SUBMODULE_REFERENCE_LOOKUP_MS);
+      const common = await commonDirectoryOf(directory, lookupDeadline);
+      if (common && name.split(/[\\/]/).every((part) => part && part !== '..' && part !== '.'
+        && (platform !== 'win32' || !/[:]|[. ]$/.test(part)))) {
+        const shared = pathImpl.join(common, 'modules', name);
+        if (await awaitPhase(() => fsImpl.lstat(pathImpl.join(shared, 'objects')), controls, lookupDeadline)
+          .then((stats) => stats.isDirectory(), () => false)) return shared;
+      }
+      const roots = await superprojectWorktrees(lookupDeadline);
+      return Promise.any(roots.map((root) => awaitPhase(async () => {
+        if (await directoryReachability.check(root) !== 'available' || phaseError(controls, lookupDeadline)) throw new Error();
+        const location = await inspectSubmoduleDirectory(root, resultPath);
+        if (!location.ownsRepository) throw new Error();
+        return location.path;
+      }, controls, lookupDeadline))).catch(() => null);
+    };
     const visit = async (directory: string, parentEndpoint: string | undefined, parentRemoteName: string | undefined, prefix: string, depth: number, foundAfterPlanning = false): Promise<void> => {
       if (depth > SUBMODULE_DISCOVERY_LIMITS.maxRecursionDepth) {
         throw Object.assign(new Error('Submodule recursion exceeds its depth limit'), { code: 'SUBMODULE_DISCOVERY_LIMIT_EXCEEDED' });
@@ -1489,15 +1391,16 @@ export function createNetworkOperations({
           throw Object.assign(new Error('Submodule result limit exceeded'), { code: 'SUBMODULE_DISCOVERY_LIMIT_EXCEEDED' });
         }
         const resultPath = prefix ? `${prefix}/${module.path}` : module.path;
-        let endpoint;
+        let resolvedEndpoint: ReturnType<typeof resolveHydrationSubmodule> | undefined;
         try {
           if (!parentEndpoint || !parentRemoteName) {
-            submodules.push({ path: resultPath, status: 'authorization-required', error: publicError(
-              'AUTHENTICATION_REQUIRED', 'Submodule hydration requires the exact parent fetch source and an explicit endpoint grant; fetch from a selected source and retry',
+            submodules.push({ path: resultPath, status: 'invalid', error: publicError(
+              'SUBMODULE_SOURCE_LOCAL', 'Submodules weren\'t fetched: OpenChamber fetches them only through a network remote, and this worktree has none to use. The repository\'s remote is a folder on this computer, it has no remote, or its branch tracks none. Work in the repository folder itself, or start the worktree from a branch whose upstream is a network remote.',
             ) });
             continue;
           }
-          endpoint = resolveHydrationSubmodule(module, parentEndpoint, prefix);
+          const endpoint = resolveHydrationSubmodule(module, parentEndpoint, prefix);
+          resolvedEndpoint = endpoint;
           const publicEndpoint = { displayUrl: redactRemoteUrl(endpoint.endpoint), fingerprint: fingerprintRemoteUrl(endpoint.endpoint) };
           const location = await inspectSubmoduleDirectory(directory, module.path);
           const childDirectory = location.path;
@@ -1512,48 +1415,15 @@ export function createNetworkOperations({
             throw Object.assign(new Error('Existing submodule checkout does not match its gitlink'), { code: 'INVALID_SUBMODULE_GITLINK' });
           }
           const clonesChild = !childHead;
-          if (clonesChild) {
-            const transfer = await auxiliaryTransport(
-              childPlan(directory), 'submodule', endpoint.endpoint, controls, deadline, foundAfterPlanning,
-            );
-            if (transfer.authority.transportMode === 'managed') await controls.markStepCompleted('authenticated');
-            let keepChild = childExists;
-            let childIdentity: string | undefined;
-            let childBirthtimeHolds = false;
-            try {
-              if (!childExists) {
-                await ensureSubmoduleParentDirectories(directory, module.path, controls, deadline);
-                await awaitMutation(() => fsImpl.mkdir(childDirectory), controls, deadline, async () => {
-                  const stats = await fsImpl.lstat(childDirectory);
-                  if (stats.isSymbolicLink() || !stats.isDirectory()) {
-                    throw operationError('CONFLICT', 'Submodule checkout path ownership changed', 409);
-                  }
-                  childBirthtimeHolds = await birthtimeHoldsStill(fsImpl, pathImpl, childDirectory);
-                  childIdentity = directoryIdentity(await fsImpl.lstat(childDirectory), childBirthtimeHolds);
-                });
-              }
-              await auxiliaryTransfer(transfer, hydrationPlan, controls, [
-                'clone', '--no-checkout', '--no-tags', '--', endpoint.endpoint, childDirectory,
-              ], { ...transfer.context, env: { ...transfer.context.env, GIT_LFS_SKIP_SMUDGE: '1' } }, deadline);
-              await controls.markStepCompleted('transferred');
-              await localGit(childDirectory, ['checkout', '--force', '--detach', module.gitlink], controls, deadline, { disableLfsFilters: true });
-              childHead = (await localGit(childDirectory, ['rev-parse', '--verify', 'HEAD'], controls, deadline)).trim().toLowerCase();
-              if (childHead !== module.gitlink) {
-                throw Object.assign(new Error('Submodule checkout does not match its gitlink'), { code: 'INVALID_SUBMODULE_GITLINK' });
-              }
-              keepChild = true;
-            } finally {
-              const cleanupFailed = await safeRevoke(transfer.context, hydrationPlan.operationId);
-              if (!keepChild && childIdentity) {
-                const cleanup = await quarantineAndClean(childDirectory, hydrationPlan.operationId, async (moved) => {
-                  const stats = await fsImpl.lstat(moved);
-                  return stats.isDirectory() && directoryIdentity(stats, childBirthtimeHolds) === childIdentity;
-                });
-                if (!cleanup.removed) rethrow(operationError('UNKNOWN', 'Submodule checkout cleanup failed', 500));
-              }
-              if (cleanupFailed) rethrow(operationError('UNKNOWN', 'Submodule credential cleanup failed', 500));
-            }
-          }
+          if (clonesChild) await cloneSubmoduleCheckout({
+            operationId: hydrationPlan.operationId, directory, childDirectory, childExists, gitlink: module.gitlink,
+            rawEndpoint: endpoint.endpoint, controls, deadline, fsImpl, pathImpl, localGit,
+            openTransport: (from) => auxiliaryTransport(childPlan(from), 'submodule', endpoint.endpoint, controls, deadline, foundAfterPlanning),
+            transferGit: (transfer, args, context, until, options) => auxiliaryTransfer(transfer, hydrationPlan, controls, args, context, until, options),
+            ensureParentDirectories: () => ensureSubmoduleParentDirectories(directory, module.path, controls, deadline),
+            findReferenceStore: () => existingSubmoduleStore(directory, module.name, resultPath),
+            sameAuxiliaryAuthority, safeRevoke, quarantineAndClean, directoryIdentity, operationError, rethrow, errorFields, occupied, phaseError, awaitPhase, awaitMutation,
+          });
           submodules.push({ path: resultPath, status: 'succeeded', endpoint: publicEndpoint });
           await visit(childDirectory, endpoint.endpoint, 'origin', resultPath, depth + 1, foundAfterPlanning || clonesChild);
         } catch (error) {
@@ -1563,9 +1433,9 @@ export function createNetworkOperations({
             submodules[existing] = { path: resultPath, ...failure, endpoint: occupied(submodules[existing]).endpoint };
           } else if (existing === -1) {
             const failedModule: HydrationPart = { path: resultPath, ...failure };
-            if (endpoint) failedModule.endpoint = {
-              displayUrl: redactRemoteUrl(endpoint.endpoint),
-              fingerprint: fingerprintRemoteUrl(endpoint.endpoint),
+            if (resolvedEndpoint) failedModule.endpoint = {
+              displayUrl: redactRemoteUrl(resolvedEndpoint.endpoint),
+              fingerprint: fingerprintRemoteUrl(resolvedEndpoint.endpoint),
             };
             submodules.push(failedModule);
           }
@@ -1586,8 +1456,8 @@ export function createNetworkOperations({
         return;
       }
       if (!parentEndpoint || !parentRemoteName) {
-        lfs.push({ path: lfsPath, status: 'authorization-required', error: publicError(
-          'AUTHENTICATION_REQUIRED', 'Git LFS hydration requires the exact parent fetch source and an explicit HTTPS endpoint grant; fetch from a selected source and retry',
+        lfs.push({ path: lfsPath, status: 'invalid', error: publicError(
+          'LFS_SOURCE_LOCAL', 'Git LFS files weren\'t fetched: OpenChamber fetches them only through a network remote, and this worktree has none to use. The repository\'s remote is a folder on this computer, it has no remote, or its branch tracks none. Work in the repository folder itself, or start the worktree from a branch whose upstream is a network remote.',
         ) });
         return;
       }
@@ -1607,15 +1477,15 @@ export function createNetworkOperations({
         lfsBinaryAvailable: Boolean(binaryResult.trim()),
       });
       if (!discovery.needed) lfs.push({ path: lfsPath, status: 'not-needed' });
-      else if (discovery.client.status === 'missing') lfs.push({
-        path: lfsPath, status: 'client-missing',
-        error: publicError('GIT_LFS_CLIENT_MISSING', 'Git LFS is required for this checkout; install git-lfs and retry'),
-      });
       else {
-        const rawEndpoint = resolvedLfsEndpoint(discovery.endpoint).candidate.endpoint;
+        const { candidate: { endpoint: rawEndpoint }, source } = resolvedLfsEndpoint(discovery.endpoint);
         const endpoint = { displayUrl: redactRemoteUrl(rawEndpoint), fingerprint: fingerprintRemoteUrl(rawEndpoint) };
+        if (discovery.client.status === 'missing') {
+          lfs.push({ path: lfsPath, status: 'client-missing', endpoint: isSafeDisplayEndpoint(endpoint.displayUrl) ? endpoint : undefined, error: LFS_CLIENT_MISSING_ERROR });
+          return;
+        }
         try {
-          const transfer = await auxiliaryTransport(childPlan(directory), 'lfs', rawEndpoint, controls, deadline, foundAfterPlanning);
+          const transfer = await auxiliaryTransport(childPlan(directory), 'lfs', rawEndpoint, controls, deadline, foundAfterPlanning, source === 'git-remote' ? parentEndpoint : undefined);
           if (transfer.authority.transportMode === 'managed') await controls.markStepCompleted('authenticated');
           try {
             const context = { ...transfer.context, env: { ...transfer.context.env, GIT_LFS_SKIP_SMUDGE: '1' } };
@@ -1624,7 +1494,7 @@ export function createNetworkOperations({
             ], context, deadline);
             await controls.markStepCompleted('transferred');
             await commandResult(transfer.auxiliaryPlan, controls, [
-              '-c', `lfs.url=${rawEndpoint}`, 'lfs', 'checkout',
+              '-c', `lfs.url=${rawEndpoint}`, ...(discovery.cleanFilter ? ['-c', `filter.lfs.clean=${discovery.cleanFilter}`] : []), 'lfs', 'checkout',
             ], context, deadline);
           } finally {
             if (await safeRevoke(transfer.context, hydrationPlan.operationId)) {
@@ -1687,11 +1557,10 @@ export function createNetworkOperations({
     const operationId = `${plan.operationId}:lfs-upload`;
     const recordId = `git:${operationId}`;
     try {
-      const objects = await localGit(plan.directory, ['rev-list', '--objects', '--no-object-names', occupied(plan.sourceSha), '--'], controls, deadline,
-        { maxOutputBytes: LFS_DISCOVERY_LIMITS.maxFilesBytes, rawOutput: true });
-      const pointers = await scanLfsPushObjects(objects, (args, input) => localGit(plan.directory, args, controls, deadline,
-        { input, maxOutputBytes: LFS_DISCOVERY_LIMITS.maxBatchBytes, rawOutput: true }));
+      const pointers = await scanLfsPublication(occupied(plan.sourceSha), (args, input, maxOutputBytes) => localGit(plan.directory, args, controls, deadline,
+        { input, maxOutputBytes, rawOutput: true }), () => lsRemote(plan, controls, deadline, ['--heads', '--tags']));
       if (!pointers.length) return false;
+      await transferConfig(plan, normalizeGitRemoteEndpoint(occupied(plan.rawEndpoint)).protocol, controls, deadline);
       const configRef = `${plan.sourceSha}:.lfsconfig`;
       const configObject = await localGit(plan.directory, ['cat-file', '--batch-check'], controls, deadline,
         { input: Buffer.from(`${configRef}\n`) });
@@ -1787,14 +1656,15 @@ export function createNetworkOperations({
       const code = interrupted?.code ?? (requiredErrorFields(cause).cancelled ? 'CANCELLED' : error.timedOut ? 'TIMEOUT'
         : error.code === 'GIT_AUXILIARY_AUTHORIZATION_REQUIRED' ? 'AUTHENTICATION_REQUIRED'
           : String(error.code).includes('LFS') && error.code !== 'GIT_LFS_CLIENT_MISSING' ? 'INVALID_REQUEST'
-            : ['GIT_LFS_CLIENT_MISSING', 'AUTHENTICATION_REQUIRED', 'REMOTE_CHANGED', 'STALE_CONFIG', 'INVALID_REQUEST', 'UNKNOWN'].some((code) => code === error.code)
+            : ['GIT_LFS_CLIENT_MISSING', 'AUTHENTICATION_REQUIRED', 'REMOTE_CHANGED', 'STALE_CONFIG', 'INVALID_REQUEST', 'RUNTIME_UNSUPPORTED', 'UNKNOWN'].some((code) => code === error.code)
               ? error.code : 'TRANSPORT_FAILED');
       const message = code === 'GIT_LFS_CLIENT_MISSING' ? 'Install git-lfs and retry this push; LFS objects must be uploaded before publishing Git refs'
         : code === 'AUTHENTICATION_REQUIRED' ? 'Grant the exact HTTPS LFS upload endpoint a stored credential, then retry this push'
           : code === 'INVALID_REQUEST' ? 'LFS publication discovery is invalid or incomplete; Git refs were not published'
             : code === 'CANCELLED' ? 'LFS upload was cancelled; Git refs were not published'
               : code === 'TIMEOUT' ? 'LFS upload timed out; Git refs were not published'
-                : 'LFS upload preparation or transfer failed; Git refs were not published';
+                : code === 'RUNTIME_UNSUPPORTED' ? 'This transport does not support repository URL rewrites; Git refs were not published'
+                  : 'LFS upload preparation or transfer failed; Git refs were not published';
       failure = operationError(knownErrorCode(code), message, 409, { cancelled: code === 'CANCELLED', timedOut: code === 'TIMEOUT' });
     } finally {
       let cleanupFailed = await safeRevoke(context, operationId);
@@ -2114,7 +1984,7 @@ export function createNetworkOperations({
       }
       const code = cleanupFailed ? 'UNKNOWN' : [
         'STALE_REPOSITORY', 'STALE_BINDING', 'STALE_CONFIG', 'REMOTE_CHANGED',
-        'AUTHENTICATION_REQUIRED', 'AUTHENTICATION_FAILED', 'GIT_LFS_CLIENT_MISSING', 'INVALID_REQUEST', 'UNKNOWN',
+        'AUTHENTICATION_REQUIRED', 'AUTHENTICATION_FAILED', 'GIT_LFS_CLIENT_MISSING', 'INVALID_REQUEST', 'RUNTIME_UNSUPPORTED', 'UNKNOWN',
       ].some((code) => code === error.code) ? knownErrorCode(error.code) : 'TRANSPORT_FAILED';
       const publicFailure = publicError(code, cleanupFailed ? 'Git sync operation cleanup failed'
         : `${lfsUploaded ? 'LFS objects were uploaded, but Git ref publication failed. ' : ''}${redacted}`);
@@ -2320,7 +2190,7 @@ export function createNetworkOperations({
                 const specific = [...hydration.submodules, ...hydration.lfs]
                   .find((entry) => ['RUNTIME_UNSUPPORTED', 'CHECKOUT_TOO_LARGE'].some((code) => code === entry.error?.code));
                 const failure = specific?.error ?? (hydration.status === 'client-missing'
-                  ? publicError('GIT_LFS_CLIENT_MISSING', 'Git LFS is required for this checkout; install git-lfs and retry')
+                  ? LFS_CLIENT_MISSING_ERROR
                   : hydration.status === 'authorization-required'
                     ? publicError('AUTHENTICATION_REQUIRED', 'Checkout hydration requires an explicit endpoint grant')
                     : hydration.status === 'invalid'
@@ -2427,7 +2297,7 @@ export function createNetworkOperations({
       };
     }
     if (hydration.status === 'client-missing') {
-      return { state: 'failed', error: publicError('GIT_LFS_CLIENT_MISSING', 'Git LFS is required for this checkout; install git-lfs and retry'), hydration };
+      return { state: 'failed', error: LFS_CLIENT_MISSING_ERROR, hydration };
     }
     if (hydration.status === 'authorization-required') {
       return { state: 'failed', error: publicError('AUTHENTICATION_REQUIRED', 'Checkout hydration requires an explicit endpoint grant'), hydration };
@@ -2772,7 +2642,7 @@ export function createNetworkOperations({
     }, deadline);
     await registerWithAudit(plans);
     const result = await executeOperation(operationId, deadline);
-    return result.hydration;
+    return result.hydration ?? (result.error ? rethrow(Object.assign(new Error(result.error.message), { code: result.error.code })) : undefined);
   };
 
   return Object.freeze({
@@ -2857,16 +2727,12 @@ export function createNetworkOperations({
       return runHydrationOperation({ directory, parentRemoteName, parentEndpoint, repositoryAuthority });
     },
     async hydrateBoundCheckout({ directory, parentRemoteName, parentEndpoint, repositoryAuthority }: HydrationInput) {
-      let endpoint = parentEndpoint;
-      if (!endpoint && parentRemoteName && repositoryAuthority) {
-        const authority = await validateGitTransportContext({
-          directory,
-          ...repositoryAuthority,
-          remote: parentRemoteName,
-          endpointKind: 'fetch',
-        });
-        endpoint = authority.endpoint;
-      }
+      const deadline = Date.now() + timeoutMs;
+      const endpoint = parentEndpoint || !parentRemoteName || !repositoryAuthority ? parentEndpoint : await resolveHydrationSource({
+        directory, parentRemoteName, repositoryAuthority, validateGitTransportContext,
+        readConfiguredUrl: () => localGit(directory, ['remote', 'get-url', parentRemoteName], undefined, deadline, { allowedCodes: [0, 2, 128] }),
+        inspect: (configured) => inspectCheckoutHydration({ directory, parentEndpoint: configured, parentRemoteName, deadline }),
+      });
       return runHydrationOperation({ directory, parentRemoteName, parentEndpoint: endpoint, repositoryAuthority });
     },
     inspectCheckoutHydration: async ({ directory, parentEndpoint, parentRemoteName }: HydrationInput) => {
@@ -2875,6 +2741,7 @@ export function createNetworkOperations({
       });
       return inspection;
     },
+    inspectCheckoutAuxiliary: async ({ kind, path, ...input }: HydrationInput & Pick<HydrationTransfer, 'kind' | 'path'>) => checkoutAuxiliaryOf(await inspectCheckoutHydration(input), kind, path),
     get: (operationId: string) => operationRegistry.get(operationId),
     cancel(operationId: string) {
       if (!auditStore) return operationRegistry.cancel(operationId);

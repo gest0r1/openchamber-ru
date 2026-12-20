@@ -59,6 +59,11 @@ jobs:
           set -euo pipefail
           if [[ "$EVENT_NAME" == workflow_run ]]; then
             version=$(node -p "require('./.github/release-request.json').version")
+            if [[ "$version" == null ]]; then
+              echo "No automatic release requested."
+              echo 'proceed=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           elif [[ -n "$INPUT_VERSION" ]]; then
             version="$INPUT_VERSION"
           else

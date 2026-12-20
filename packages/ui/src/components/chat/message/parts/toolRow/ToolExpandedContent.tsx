@@ -14,7 +14,7 @@ import { formatInputForDisplay, coerceToText } from '../../toolRenderers';
 import { Icon } from '@/components/icon/Icon';
 import { DiffViewToggle, type DiffViewMode } from '../../DiffViewToggle';
 import { useDefaultDiffViewMode } from '../../useDefaultDiffViewMode';
-import { type GuestToolRule } from '@/lib/guests/tool-presentation';
+import { resolveGuestToolInputCode, type GuestToolRule } from '@/lib/guests/tool-presentation';
 import { prepareTaskToolOutput } from '../taskToolModel';
 import { fenceUiBlocks } from '../../../uiBlocks/taggedBlocks';
 import { useProgramCheck } from '../../../uiBlocks/useUiBlockComponent';
@@ -25,7 +25,10 @@ import { getToolDiffPreviewText, isToolDiffPreviewOversized } from '../toolDiffP
 import { useStreamingTextThrottle } from '../../../hooks/useStreamingTextThrottle';
 import { getToolOutput } from '../toolOutput';
 import { toAbsoluteFilePath } from '@/lib/path-utils';
-import { executeOutputTruncation, executeScript, executeToolCalls, isEditTool, isExecuteTool, isFileChangeTool, isPatchTool, isQuestionTool, isShellTool, isSubagentTool, isTodoWriteTool, isWebSearchTool, todoWriteItems, isWriteTool, isOpenChamberTool, openChamberCallSummary } from '@/lib/opencode/tools';
+import { executeOutputTruncation, soleNamedCall, isEditTool, isExecuteTool, isFileChangeTool, isPatchTool, isQuestionTool, isShellTool, isSubagentTool, isTodoWriteTool, isWebSearchTool, todoWriteItems, isWriteTool, isOpenChamberTool, openChamberCallSummary } from '@/lib/opencode/tools';
+import { ScriptBody } from './ScriptBody';
+import { toolContentShellChars } from '@/lib/opencode/toolContentShells';
+import { askedQuestions } from '@/lib/opencode/questionInput';
 import { parseWebSearchOutput, webSearchProviderOf } from '@/lib/opencode/websearch';
 import { OpenChamberToolOutput } from '../OpenChamberToolOutput';
 import { LeadToolOutput } from '../LeadToolOutput';
@@ -37,7 +40,7 @@ import { WebSearchResults } from '../WebSearchResults';
 import { TodoWriteList } from '../TodoWriteList';
 import { createPortal } from 'react-dom';
 import type { ToolStateWithMetadata } from './types';
-import { TOOL_COLLAPSED_CUSTOM_STYLE, CODE_TAG_PROPS, TOOL_ERROR_TITLE_STYLE } from './toolRowStyles';
+import { TOOL_COLLAPSED_CUSTOM_STYLE, CODE_TAG_PROPS } from './toolRowStyles';
 import { getRelativePath } from './toolPaths';
 import { buildWritePreviewPatch } from './toolChangeSummary';
 import { getToolDiagnosticSection } from './toolDiagnostics';
@@ -60,20 +63,30 @@ interface ToolExpandedContentProps {
     onShowPopup?: (content: ToolPopupContent) => void;
     presentation: GuestToolRule | null;
     headerActionsSlot: HTMLElement | null;
+    delegateHeaderTooltips?: boolean;
+    onInspect?: () => void;
 }
 
 const OVERSIZED_PATCH_HUNK = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m;
 
 export const ToolExpandedContent: React.FC<ToolExpandedContentProps> = React.memo(({
-    part,
-    state,
+    part: source,
+    state: sourceState,
+    onInspect,
     currentDirectory,
     isExpanded,
     onShowPopup,
     presentation,
     headerActionsSlot,
+    delegateHeaderTooltips,
 }) => {
     const { t } = useI18n();
+    const isExecute = isExecuteTool(source.tool);
+    const part = React.useMemo(() => {
+        const named = isExecute && 'metadata' in sourceState ? soleNamedCall(sourceState.metadata) : undefined;
+        return named ? { ...source, tool: named.tool, state: { ...sourceState, input: named.input } } : source;
+    }, [isExecute, source, sourceState]);
+    const state = part.state;
     const runtime = React.useContext(RuntimeAPIContext);
     const mobileActions = useMobileAppActions();
     const defaultDiffViewMode = useDefaultDiffViewMode();
@@ -114,15 +127,14 @@ export const ToolExpandedContent: React.FC<ToolExpandedContentProps> = React.mem
         [input, part.tool, state.status],
     );
     const showTodoList = todoItems !== null && todoItems.length > 0;
-    const hideToolInputPreview = isOpenChamberTool(part.tool)
+    const inputCode = resolveGuestToolInputCode(presentation?.inputCode, input);
+    const hideToolInputPreview = presentation?.hideInputPreview === true
+        || isOpenChamberTool(part.tool)
         || showTodoList
         || (opencodeResult !== null && !showRawToolAnswer)
         || isPatchTool(part.tool)
         || isEditTool(part.tool)
         || isExecuteTool(part.tool);
-    const isExecute = isExecuteTool(part.tool);
-    const executeCode = React.useMemo(() => (isExecute ? executeScript(input) : undefined), [input, isExecute]);
-    const executeCalls = React.useMemo(() => (isExecute ? executeToolCalls(metadata) : []), [isExecute, metadata]);
     const executeTruncation = React.useMemo(
         () => (isExecute ? executeOutputTruncation(metadata) : null),
         [isExecute, metadata],
@@ -133,7 +145,7 @@ export const ToolExpandedContent: React.FC<ToolExpandedContentProps> = React.mem
     );
 
     const inputTextContent = React.useMemo(() => {
-        if (!input || typeof input !== 'object' || Object.keys(input).length === 0) {
+        if (hideToolInputPreview || !input || typeof input !== 'object' || Object.keys(input).length === 0) {
             return '';
         }
 
@@ -146,8 +158,8 @@ export const ToolExpandedContent: React.FC<ToolExpandedContentProps> = React.mem
         }
 
         return formatInputForDisplay(input, part.tool);
-    }, [input, part.tool]);
-    const hasInputText = !hideToolInputPreview && inputTextContent.trim().length > 0;
+    }, [hideToolInputPreview, input, part.tool]);
+    const hasInputText = inputTextContent.trim().length > 0;
     const webSearchOutput = React.useMemo(
         () => (isWebSearchTool(part.tool) && state.status === 'completed' && hasStringOutput ? parseWebSearchOutput(outputString) : null),
         [hasStringOutput, outputString, part.tool, state.status],
@@ -186,7 +198,7 @@ export const ToolExpandedContent: React.FC<ToolExpandedContentProps> = React.mem
         </ToolScrollableSection>
     );
 
-    const renderResultContent = () => {
+    const renderResultContent = (changesOnly = false) => {
         const getEntryAbsolutePath = (entry: DiffPatchEntry) => toAbsoluteFilePath(currentDirectory, entry.filePath ?? entry.title);
         const openEntryFile = (entry: DiffPatchEntry, event: React.MouseEvent<HTMLButtonElement>) => {
             event.stopPropagation();
@@ -303,21 +315,21 @@ export const ToolExpandedContent: React.FC<ToolExpandedContentProps> = React.mem
                 );
             }
 
-            const questionInput = input as { questions?: Array<{ question?: string; header?: string; options?: Array<{ label: string; description: string }>; multiple?: boolean }> } | undefined;
-            if (questionInput?.questions && Array.isArray(questionInput.questions) && questionInput.questions.length > 0) {
+            const questions = askedQuestions(input);
+            if (questions.length > 0) {
                 return renderScrollableBlock(
                     <div className="space-y-2">
-                        {questionInput.questions.map((q, index) => (
+                        {questions.map((q, index) => (
                             <div key={index} className="space-y-0.5">
                                 {q.header ? (
-                                    <div dir="auto" className="typography-micro text-muted-foreground">{coerceToText(q.header)}</div>
+                                    <div dir="auto" className="typography-micro text-muted-foreground">{q.header}</div>
                                 ) : null}
-                                <FormMarkdown content={coerceToText(q.question)} size="meta" className="text-foreground" />
-                                {Array.isArray(q.options) && q.options.length > 0 ? (
-                                    <div className="flex flex-wrap gap-1 mt-0.5">
+                                <FormMarkdown content={q.question} size="meta" className="text-foreground" />
+                                {q.options.length > 0 ? (
+                                    <div className="flex flex-col items-start gap-1 mt-0.5">
                                         {q.options.map((opt) => (
-                                            <span key={coerceToText(opt.label)} dir="auto" className="typography-micro px-1.5 py-0.5 rounded oc-tile-inset text-muted-foreground">
-                                                {coerceToText(opt.label)}
+                                            <span key={opt.label} dir="auto" className="typography-micro max-w-full px-1.5 py-0.5 rounded oc-tile-inset text-muted-foreground [overflow-wrap:anywhere]">
+                                                {opt.label}
                                             </span>
                                         ))}
                                     </div>
@@ -340,44 +352,37 @@ export const ToolExpandedContent: React.FC<ToolExpandedContentProps> = React.mem
             );
         }
 
-        if (isFileChangeTool(part.tool) && (diffEntries.length > 0 || !!diagnosticSection)) {
-            const renderEntryActions = (entry: DiffPatchEntry) => (
-                <>
-                                {entry.renderMode === 'diff' ? (
-                                    <DiffViewToggle
-                                        mode={diffViewMode}
-                                        onModeChange={setDiffViewMode}
-                                        iconClassName="size-3.5"
-                                    />
-                                ) : null}
-                                <HoverTooltip label={t('chat.toolPart.openFileAtFirstChange')}>
-                                    <Button
-                                        variant="ghost"
-                                        size="icon"
-                                        className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
-                                        onClick={(event) => openEntryFile(entry, event)}
-                                        aria-label={t('chat.toolPart.openFileAtFirstChange')}
-                                    >
-                                        <Icon name="file-edit" className="size-3.5" />
-                                    </Button>
-                                </HoverTooltip>
-                                <HoverTooltip label={t('chat.toolPart.openFileDiff')}>
-                                    <Button
-                                        variant="ghost"
-                                        size="icon"
-                                        className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
-                                        onClick={(event) => openEntryDiff(entry, event)}
-                                        aria-label={t('chat.toolPart.openFileDiff')}
-                                    >
-                                        <Icon name="git-pull-request" className="size-3.5" />
-                                    </Button>
-                                </HoverTooltip>
-                </>
-            );
+        if ((changesOnly || isFileChangeTool(part.tool)) && (diffEntries.length > 0 || !!diagnosticSection)) {
+            const renderEntryActions = (entry: DiffPatchEntry, delegateTooltips = false) => {
+                const renderOpenAction = (label: string, icon: 'file-edit' | 'git-pull-request', onClick: React.MouseEventHandler<HTMLButtonElement>) => {
+                    const button = (
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
+                            onClick={onClick}
+                            aria-label={label}
+                            data-row-tooltip={delegateTooltips ? label : undefined}
+                        >
+                            <Icon name={icon} className="size-3.5" />
+                        </Button>
+                    );
+                    return delegateTooltips ? button : <HoverTooltip label={label}>{button}</HoverTooltip>;
+                };
+                return (
+                    <>
+                        {entry.renderMode === 'diff' ? (
+                            <DiffViewToggle mode={diffViewMode} onModeChange={setDiffViewMode} iconClassName="size-3.5" />
+                        ) : null}
+                        {renderOpenAction(t('chat.toolPart.openFileAtFirstChange'), 'file-edit', (event) => openEntryFile(entry, event))}
+                        {renderOpenAction(t('chat.toolPart.openFileDiff'), 'git-pull-request', (event) => openEntryDiff(entry, event))}
+                    </>
+                );
+            };
             const singleEntry = diffEntries.length === 1 && headerActionsSlot ? diffEntries[0] : null;
             return renderScrollableBlock(
                 <div className="space-y-3">
-                    {singleEntry && isExpanded && headerActionsSlot ? createPortal(renderEntryActions(singleEntry), headerActionsSlot) : null}
+                    {singleEntry && isExpanded && headerActionsSlot ? createPortal(renderEntryActions(singleEntry, delegateHeaderTooltips), headerActionsSlot) : null}
                     {diffEntries.map((entry) => (
                         <div key={entry.id} className="w-full min-w-0">
                             {singleEntry ? null : (
@@ -518,56 +523,37 @@ export const ToolExpandedContent: React.FC<ToolExpandedContentProps> = React.mem
         && diffEntries.some((entry) => entry.renderMode === 'diff' || (isToolDiffPreviewOversized(entry.patch) && OVERSIZED_PATCH_HUNK.test(getToolDiffPreviewText(entry.patch))));
     const hidesWriteInputPreview = isWriteLikeTool && shouldRenderResult && !guestReplacesResult && resultDrawsReportedPatch;
 
+    if (isExecute) {
+        return <>
+            <ScriptBody part={source} directory={currentDirectory} onInspect={onInspect}
+                changes={diffEntries.length ? renderResultContent(true) : null}
+                result={toolContentShellChars(source) === null && (shouldRenderResult || hasVisibleOutput) ? renderResultContent() : null} />
+            {executeTruncation ? <div className="typography-meta mt-1 break-words text-muted-foreground">
+                {t('chat.toolPart.outputTruncated')} <bdi>{executeTruncation.outputPath}</bdi>
+            </div> : null}
+            {state.status === 'error' ? <div className="typography-meta whitespace-pre-wrap break-words text-[var(--status-error)]">{state.error}</div> : null}
+            {attachments?.length ? <MessageFilesDisplay files={attachments} onShowPopup={onShowPopup} compact /> : null}
+        </>;
+    }
+
     return (
         <div className="relative space-y-2">
+            {inputCode ? renderScrollableBlock(
+                <div dir="ltr">
+                    <HighlightedCode
+                        {...inputCode}
+                        style={TOOL_COLLAPSED_CUSTOM_STYLE}
+                        codeStyle={CODE_TAG_PROPS.style}
+                        wrap
+                        preserveLineEndings
+                    />
+                </div>,
+                { maxHeightClass: 'max-h-60', className: 'tool-input-surface' },
+            ) : null}
             {isQuestionTool(part.tool) ? (
                 renderResultContent()
             ) : (
                 <>
-                    {isExecute ? (
-                        <div className="space-y-2">
-                            {executeCode ? renderScrollableBlock(
-                                <HighlightedCode
-                                    language="javascript"
-                                    code={executeCode}
-                                    style={TOOL_COLLAPSED_CUSTOM_STYLE}
-                                    codeStyle={CODE_TAG_PROPS.style}
-                                    wrap
-                                />,
-                                { maxHeightClass: 'max-h-60', className: 'tool-input-surface' },
-                            ) : null}
-                            {executeCalls.length > 0 ? (
-                                <div>
-                                    <div className="typography-meta font-medium text-muted-foreground mb-1">
-                                        {t('chat.toolPart.scriptCalls')}
-                                    </div>
-                                    <ul className="space-y-0.5">
-                                        {executeCalls.map((call, index) => (
-                                            <li key={`${call.tool}-${index}`} className="flex min-w-0 items-baseline gap-2">
-                                                <span
-                                                    className="typography-code flex-shrink-0"
-                                                    style={call.status === 'error' ? TOOL_ERROR_TITLE_STYLE : undefined}
-                                                >
-                                                    {call.tool}
-                                                </span>
-                                                {call.status && call.status !== 'error' && call.status !== 'completed' ? (
-                                                    <span className="typography-micro flex-shrink-0 text-muted-foreground">
-                                                        {call.status}
-                                                    </span>
-                                                ) : null}
-                                                {call.input ? (
-                                                    <span className="typography-meta truncate text-muted-foreground">
-                                                        {call.input}
-                                                    </span>
-                                                ) : null}
-                                            </li>
-                                        ))}
-                                    </ul>
-                                </div>
-                            ) : null}
-                        </div>
-                    ) : null}
-
                     {hasInputText && !hidesWriteInputPreview ? renderScrollableBlock(
                         isWriteLikeTool && writeLikeInputPatch ? (
                             <DiffPreview
@@ -595,12 +581,6 @@ export const ToolExpandedContent: React.FC<ToolExpandedContentProps> = React.mem
                     {shouldRenderResult && (
                         <div>
                             {renderResultContent()}
-                            {executeTruncation ? (
-                                <div className="typography-meta mt-1 text-muted-foreground">
-                                    {t('chat.toolPart.outputTruncated')}
-                                    {executeTruncation.outputPath ? ` \u2014 ${executeTruncation.outputPath}` : ''}
-                                </div>
-                            ) : null}
                         </div>
                     )}
 
