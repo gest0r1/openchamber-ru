@@ -38,6 +38,8 @@ describe('notification template locales', () => {
     expect(normalizeNotificationLocale('pt_br')).toBe('pt-BR');
     expect(normalizeNotificationLocale('fr-CA')).toBe('fr');
     expect(normalizeNotificationLocale('de-DE')).toBe('de');
+    expect(normalizeNotificationLocale('ru-RU')).toBe('ru');
+    expect(notificationTexts('ru-RU').permissionTitle).toBe('Требуется разрешение');
     expect(normalizeNotificationLocale('ko-KR')).toBe('ko');
   });
 

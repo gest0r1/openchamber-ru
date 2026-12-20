@@ -21,6 +21,28 @@ const en = {
   shareAnswersTitle: '{count} answers to shared pages',
 };
 
+const ru = {
+  readyTitle: '{agent_name} готов к работе',
+  readyMessage: '{model_name} завершила задачу',
+  errorTitle: 'Ошибка инструмента',
+  errorBody: 'Произошла ошибка',
+  questionTitle: 'Нужен ваш ответ',
+  questionBody: 'Агент ждёт вашего ответа',
+  permissionTitle: 'Требуется разрешение',
+  permissionBody: 'Агент ждёт вашего подтверждения',
+  planModeTitle: 'Перейти в режим планирования',
+  buildModeTitle: 'Перейти в режим разработки',
+  reviewCleanTitle: 'Проверка завершена',
+  reviewCleanBody: 'Открытых замечаний нет',
+  reviewDisputedTitle: 'Для завершения проверки нужно ваше решение',
+  reviewDisputedBody: 'Остались спорные замечания',
+  reviewLimitTitle: 'Проверка остановлена после пяти циклов',
+  reviewLimitBody: 'Остались открытые замечания',
+  reviewFailedTitle: 'Не удалось провести проверку',
+  shareAnswerTitle: '{label} ответил на «{title}»',
+  shareAnswersTitle: 'Ответов на опубликованные страницы — {count}',
+};
+
 const de = {
   readyTitle: '{agent_name} ist bereit',
   readyMessage: '{model_name} hat die Aufgabe abgeschlossen',
@@ -381,6 +403,7 @@ export const NOTIFICATION_TEXT_BY_LOCALE = {
   'zh-CN': zhCN,
   'zh-TW': zhTW,
   uk,
+  ru,
   es,
   'pt-BR': ptBR,
   ko,
@@ -397,6 +420,7 @@ const DEFAULT_NOTIFICATION_LOCALE = 'en';
 
 const TURN_NOTIFICATION_TITLES = {
   en: { workDone: 'Work looks done', waitingOnYou: 'Waiting on you' },
+  ru: { workDone: 'Похоже, работа завершена', waitingOnYou: 'Нужен ваш ответ' },
   de: { workDone: 'Die Arbeit scheint fertig', waitingOnYou: 'Der Agent wartet auf dich' },
   fr: { workDone: 'Le travail semble terminé', waitingOnYou: 'L’agent attend votre réponse' },
   nl: { workDone: 'Het werk lijkt klaar', waitingOnYou: 'De agent wacht op je' },
