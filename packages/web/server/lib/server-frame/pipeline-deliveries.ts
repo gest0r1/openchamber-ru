@@ -7,8 +7,9 @@ export function createPipelineDeliveries(options: Parameters<typeof createDispat
   return {
     ...results,
     start: () => {
-      results.start();
+      const unsubscribe = results.start();
       approvals ??= startOwnerApprovalContinuations(options);
+      return unsubscribe;
     },
     stop: () => {
       approvals?.stop();
