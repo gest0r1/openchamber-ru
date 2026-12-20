@@ -185,7 +185,12 @@ itself; it can only ask and wait.
   tabs in the user's profile instead; an open agent tab remounts at its
   current address when it changes, since a view keeps the partition it was
   created with. A link an agent's page opens in a new tab becomes another tab
-  of the same agent. The user's own tabs stay in the user's profile while the
+  of the same agent. A scripted popup a page opens in answer to a session's
+  input (click, hover, typing, a dialog answer), or shortly after, becomes a
+  background tab of that session, in the user's tab too
+  (`packages/electron/DOCUMENTATION.md`); a popup from the user's tab keeps
+  the user's profile and its sign-ins (the tab's `usesUserLogins`); with no calling session it becomes
+  a background tab of whoever owns the tab it came from. The user's own tabs stay in the user's profile while the
   agent drives them. The shell hardens, keeps and flushes both profiles alike.
   A guest view is transparent, so a page with no background of its own used
   to show the app behind it and capture as black. Every panel page gets a
@@ -218,8 +223,9 @@ itself; it can only ask and wait.
   `BrowserPane`), and an action that gets no answer in 12 s fails. An element
   with something drawn over its centre is refused with what covers it, since a
   real click would land on the cover. `browser.type` selects the field's
-  content and inserts the text, so it replaces what was there, then reads the
-  value back. An HTML drag (the source or an ancestor `draggable`, as links and
+  content and replaces it, then reads the value back. The desktop driver sends
+  keyboard events for US printable characters; other text and input over 512
+  UTF-16 code units use direct insertion. An HTML drag (the source or an ancestor `draggable`, as links and
   images are by default) runs as the page's own drag events with one
   `DataTransfer`: a real one starts the system's drag session in the app's
   window, which Electron does not let a guest's debugger intercept, and the
@@ -376,7 +382,12 @@ who served it: the script's own data, or `drivable: false` from the web tab.
 - The result route parses its own body. This server has no global body parser,
   and a missing one silently turns every answer into an agent-visible timeout.
 - Request payload limits are sized for a page snapshot (visible text plus every
-  interactive element), not for a control message.
+  interactive element). Screenshots use `/api/browser-control/capture-result`
+  with a 48 MiB JSON limit, below the machine dispatcher's 50 MiB limit, so a
+  full-resolution JPEG can travel without downscaling. If delivery is refused,
+  the renderer answers the same request with a small error over `/result`.
+  A paired machine accepts this fallback only as a failure without image data
+  for the matching browser session. Its remote-file policy still gates images.
 - The provider path never trusts the setting alone: the extension is
   re-checked against the catalog on every action, and the grant list handed to
   the service proxy is the catalog's effective list, so a version that widened

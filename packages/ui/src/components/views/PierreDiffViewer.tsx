@@ -13,6 +13,7 @@ import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
 import { useWorkerPool } from '@/contexts/DiffWorkerProvider';
 import { ensurePierreThemeRegistered, getResolvedShikiTheme } from '@/lib/shiki/appThemeRegistry';
 import { DIFFS_HIGHLIGHTER } from '@/lib/shiki/diffsHighlighter';
+import { MAX_HIGHLIGHTED_LINE_LENGTH } from '@/components/chat/markdown/highlightsEngine';
 import { getDefaultTheme } from '@/lib/theme/themes';
 
 import { useDeviceInfo } from '@/lib/device';
@@ -85,16 +86,19 @@ const PierreDiffViewerBody: React.FC<
   fileDiff: incomingFileDiff,
   language,
   fileName,
+  commentLabel,
   commentOrigin,
   renderSideBySide,
   wrapLines,
   layout = 'fill',
+  suspended,
   enableComments = true,
   hunkActions,
   onExpandContextRequest,
   pendingContextExpansion = null,
   contextLoading = false,
   onFindWordRequest,
+  onUnsavedCommentChange,
   handleRef,
 }) => {
   const themeContext = useOptionalThemeSystem();
@@ -123,6 +127,7 @@ const PierreDiffViewerBody: React.FC<
   const diffInstanceRef = useRef<PierreFileDiff<DiffAnnotation> | null>(null);
   const sharedVirtualizerRef = useRef<SharedVirtualizer | null>(null);
   const instanceVirtualizerRef = useRef<Virtualizer | null>(null);
+  const pendingCodeScrollRef = useRef<number | null>(null);
 
   const {
     selection,
@@ -134,6 +139,7 @@ const PierreDiffViewerBody: React.FC<
     deleteDraft,
     fileDrafts,
     review,
+    reviewUnavailable,
     reviewItems,
     reviewField,
     excerptOf,
@@ -152,14 +158,16 @@ const PierreDiffViewerBody: React.FC<
     modified,
     incomingFileDiff,
     fileName,
+    commentLabel,
     language,
     commentOrigin,
     enableComments,
     isMobile,
     diffInstanceRef,
+    onUnsavedCommentChange,
   });
 
-  const { commentHostsRef, typingFieldRef, holdTypingField, renderAnnotation } = useAnnotationRenderer({
+  const { commentHostsRef, returnTypingField, holdTypingField, renderAnnotation } = useAnnotationRenderer({
     diffContainerRef,
     requestTrailingExpansionRef,
     showLinesBelowLabel,
@@ -202,6 +210,7 @@ const PierreDiffViewerBody: React.FC<
   const fileDiff = useDiffSwapAfterHighlight(incomingFileDiff, workerPool);
 
   const scrollToLine = useDiffScrollToLine({
+    pendingCodeScrollRef,
     fileDiff,
     diffInstanceRef,
     diffContainerRef,
@@ -223,10 +232,8 @@ const PierreDiffViewerBody: React.FC<
     if (hasHunkAnchors) captureHunkTargets(node, instance, phase);
     if (phase !== 'unmount' && findMatchesRef.current.length > 0) applyFindHighlights();
     if (phase === 'unmount') return;
-    const typing = typingFieldRef.current;
-    typingFieldRef.current = null;
-    if (typing?.isConnected && document.activeElement === document.body) typing.focus({ preventScroll: true });
-  }, [applyFindHighlights, captureHunkTargets, findMatchesRef, hasHunkAnchors, typingFieldRef]);
+    returnTypingField();
+  }, [applyFindHighlights, captureHunkTargets, findMatchesRef, hasHunkAnchors, returnTypingField]);
 
   const options = useMemo<FileDiffOptions<DiffAnnotation, undefined>>(() => ({
     theme: {
@@ -238,10 +245,10 @@ const PierreDiffViewerBody: React.FC<
     diffStyle: renderSideBySide ? 'split' : 'unified',
     diffIndicators: 'none',
     hunkSeparators: 'line-info-basic',
-    lineDiffType: 'none',
+    lineDiffType: 'word-line',
     maxLineDiffLength: isLargeContent ? 0 : 1000,
-    maxLineLengthForHighlighting: isLargeContent ? 1 : 1000,
-    tokenizeMaxLineLength: isLargeContent ? 1 : 1000,
+    maxLineLengthForHighlighting: isLargeContent ? 1 : MAX_HIGHLIGHTED_LINE_LENGTH,
+    tokenizeMaxLineLength: isLargeContent ? 1 : MAX_HIGHLIGHTED_LINE_LENGTH,
     collapsedContextThreshold: 0,
     expansionLineCount: 20,
     overflow: wrapLines ? 'wrap' : 'scroll',
@@ -250,8 +257,8 @@ const PierreDiffViewerBody: React.FC<
     enableGutterUtility: enableComments,
     onGutterUtilityClick: enableComments ? handleGutterUtilityClick : undefined,
     onLineClick: enableComments || onFindWordRequest ? handleLineClick : undefined,
-    onLineEnter: hunkAnchors.length > 0 ? handleHunkLineEnter : undefined,
-    onLineLeave: hunkAnchors.length > 0 ? handleHunkLineLeave : undefined,
+    onLineEnter: handleHunkLineEnter,
+    onLineLeave: handleHunkLineLeave,
     onLineSelected: enableComments ? handleSelectionChange : undefined,
     unsafeCSS: [
       WEBKIT_SCROLL_FIX_CSS,
@@ -275,6 +282,8 @@ const PierreDiffViewerBody: React.FC<
   });
 
   useDiffInstance({
+    suspended,
+    pendingCodeScrollRef,
     diffRootRef,
     diffContainerRef,
     diffInstanceRef,
@@ -301,6 +310,7 @@ const PierreDiffViewerBody: React.FC<
   });
 
   useShadowRootPass({
+    suspended,
     diffContainerRef,
     forceUpdate,
     applyFindHighlights,
@@ -312,6 +322,7 @@ const PierreDiffViewerBody: React.FC<
   });
 
   useContextExpansion({
+    suspended,
     diffContainerRef,
     diffInstanceRef,
     requestTrailingExpansionRef,
@@ -334,7 +345,7 @@ const PierreDiffViewerBody: React.FC<
       editingDraftId={editingDraftId}
       commentText={commentText}
       onTextChange={setCommentText}
-      fileLabel={fileName ?? ''}
+      fileLabel={commentLabel ?? fileName ?? ''}
       onSave={handleSaveComment}
       onCancel={handleCancelComment}
       review={review}
@@ -359,7 +370,7 @@ const PierreDiffViewerBody: React.FC<
 
   if (layout === 'fill') {
     return (
-      <div className={cn("flex flex-col relative", "size-full")} style={editorCode?.style} data-diff-virtual-root>
+      <div className={cn("flex flex-col relative", "size-full")} style={editorCode?.style} data-diff-virtual-root onPointerLeave={handleHunkLineLeave}>
         <div className="flex-1 relative min-h-0">
           <ScrollableOverlay
             outerClassName="pierre-diff-wrapper size-full"
@@ -372,6 +383,9 @@ const PierreDiffViewerBody: React.FC<
             </div>
           </ScrollableOverlay>
           {commentOverlays}
+          {reviewUnavailable ? (
+            <p className="px-3 py-1.5 typography-meta text-[var(--status-warning)]">{t('review.threadsUnavailable')}</p>
+          ) : null}
           {hunkActionPortals}
         </div>
       </div>
@@ -379,11 +393,14 @@ const PierreDiffViewerBody: React.FC<
   }
 
   return (
-    <div className={cn("relative", "w-full")}>
+    <div className={cn("relative", "w-full")} onPointerLeave={handleHunkLineLeave}>
       <div ref={diffRootRef} className="pierre-diff-wrapper w-full overflow-x-auto overflow-y-visible relative" style={editorCode?.style}>
       <div ref={diffContainerRef} className="w-full" />
     </div>
     <DiffStickyScrollbar containerRef={diffContainerRef} />
+    {reviewUnavailable ? (
+      <p className="px-3 py-1.5 typography-meta text-[var(--status-warning)]">{t('review.threadsUnavailable')}</p>
+    ) : null}
     {commentOverlays}
     {hunkActionPortals}
   </div>

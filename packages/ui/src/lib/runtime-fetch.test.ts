@@ -1,12 +1,54 @@
 import { describe, expect, test } from 'bun:test';
+import { changeConversationRevert } from '@/lib/opencode/conversation-revert';
 import { createRuntimeOpencodeClient } from '@/lib/opencode/client';
 import { addRuntimeProxyHeaders, buildRuntimeFetchUrl, installRuntimeFetchBridge, isLatin1Safe, runtimeFetch, sanitizeHeadersForBrowser } from './runtime-fetch';
+import { useSessionUIStore } from '@/sync/session-ui-store';
 import { answerRenderedPage } from './renderPageAnswer';
-import { clearRuntimeAuthCredentialProvider, setRuntimeBearerToken, setRuntimeExtraHeaders } from './runtime-auth';
+import { clearRuntimeAuthCredentialProvider, setRuntimeAuthCredentialProvider, setRuntimeBearerToken, setRuntimeExtraHeaders } from './runtime-auth';
+import { captureRuntimeInstance, getRuntimeApiBaseUrl, getRuntimeKey, switchRuntimeEndpoint } from './runtime-switch';
 import { configureRuntimeUrlResolver, getRuntimeUrlResolver, setRuntimeUrlResolver } from './runtime-url';
 import { serveTestHttp } from './test-http-server';
 
 const originalFetch = globalThis.fetch;
+
+for (const change of ['another server', 'away and back', 'same server address'] as const) {
+  test(`a Git request preparing credentials across a change to ${change} keeps its visit`, async () => {
+    const original = { apiBaseUrl: getRuntimeApiBaseUrl(), runtimeKey: getRuntimeKey() };
+    const resolver = getRuntimeUrlResolver();
+    const sent: string[] = [];
+    let release = () => {};
+    const credentials = new Promise<null>((resolve) => { release = () => resolve(null); });
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL) => {
+      sent.push(String(input));
+      return Response.json({});
+    }, originalFetch);
+    const first = { apiBaseUrl: 'https://git-a.example', runtimeKey: 'git-a' };
+    try {
+      switchRuntimeEndpoint(first);
+      setRuntimeAuthCredentialProvider(() => credentials);
+      const route = '/api/git/network-operations/test/execute';
+      const execution = runtimeFetch(route, { method: 'POST', isCurrentVisit: captureRuntimeInstance() });
+      if (change === 'same server address') {
+        switchRuntimeEndpoint({ ...first, apiBaseUrl: 'https://git-a-new.example' });
+        release();
+        expect((await execution).ok).toBe(true);
+        expect(sent.filter((url) => url.endsWith(route))).toEqual([`https://git-a-new.example${route}`]);
+      } else {
+        switchRuntimeEndpoint({ apiBaseUrl: 'https://git-b.example', runtimeKey: 'git-b' });
+        if (change === 'away and back') switchRuntimeEndpoint(first);
+        release();
+        await expect(execution).rejects.toThrow('The server changed before the request was sent.');
+        expect(sent.filter((url) => url.endsWith(route))).toEqual([]);
+      }
+    } finally {
+      release();
+      switchRuntimeEndpoint(original);
+      clearRuntimeAuthCredentialProvider();
+      setRuntimeUrlResolver(resolver);
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
 
 test('absolute runtime asset reads carry auth while external asset reads stay anonymous', async () => {
   const previous = getRuntimeUrlResolver();
@@ -32,7 +74,31 @@ test('absolute runtime asset reads carry auth while external asset reads stay an
   }
 });
 
-test('mobile runtime credentials cannot follow HTTP redirects through fetch or the bridge', async () => {
+for (const [status, body, message] of [
+  [404, null, 'This OpenCode server cannot guarantee a conversation-only rewind'],
+  [409, { code: 'openchamber:staged-file-revert' }, 'A file rewind is already staged'],
+  [409, { code: 'other-conflict' }, 'Conversation rewind failed (409)'],
+  [500, { code: 'openchamber:staged-file-revert' }, 'Conversation rewind failed (500)'],
+] as const) test(`conversation-only rewind handles ${status}: ${message}`, async () => {
+  const previous = getRuntimeUrlResolver();
+  const calls: { path: string; directory: string | undefined; body: string }[] = [];
+  const server = await serveTestHttp(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    calls.push({ path: request.url ?? '', directory: request.headers['x-opencode-directory']?.toString(), body: Buffer.concat(chunks).toString() });
+    response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+  });
+  try {
+    configureRuntimeUrlResolver({ apiBaseUrl: server.url.toString() });
+    await expect(changeConversationRevert('ses_1', { messageID: 'msg_1' }, '/project')).rejects.toThrow(message);
+    expect(calls).toEqual([{ path: '/api/session/ses_1/revert/conversation-only', directory: '%2Fproject', body: '{"messageID":"msg_1"}' }]);
+  } finally {
+    setRuntimeUrlResolver(previous);
+    server.close();
+  }
+});
+
+test('mobile and desktop runtime credentials cannot follow HTTP redirects through fetch or the bridge', async () => {
   const previous = getRuntimeUrlResolver();
   const originalWindow = globalThis.window;
   let targetRequests = 0;
@@ -45,22 +111,26 @@ test('mobile runtime credentials cannot follow HTTP redirects through fetch or t
     response.end();
   });
   try {
-    Object.defineProperty(globalThis, 'window', { configurable: true, value: {
-      location: { protocol: 'capacitor:', origin: 'capacitor://localhost', href: 'capacitor://localhost' },
-      fetch: originalFetch,
-    } });
+    const testWindow = { location: {}, fetch: originalFetch };
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: testWindow });
     configureRuntimeUrlResolver({ apiBaseUrl: source.url.toString() });
     setRuntimeExtraHeaders({ 'X-Proxy-Secret': 'synthetic-only' });
     const url = new URL('/health', source.url);
-    for (const input of [url.toString(), url, new Request(url)]) {
-      await expect(runtimeFetch(input, { redirect: 'follow' })).rejects.toThrow();
-    }
-    installRuntimeFetchBridge();
-    for (const input of [url.toString(), url, new Request(url)]) {
-      await expect(window.fetch(input, { redirect: 'follow' })).rejects.toThrow();
+    for (const location of [
+      { protocol: 'capacitor:', origin: 'capacitor://localhost', href: 'capacitor://localhost' },
+      { protocol: 'http:', origin: 'http://127.0.0.1:1', href: 'http://127.0.0.1:1/' },
+    ]) {
+      testWindow.location = location;
+      for (const input of [url.toString(), url, new Request(url)]) {
+        await expect(runtimeFetch(input, { redirect: 'follow' })).rejects.toThrow();
+      }
+      installRuntimeFetchBridge();
+      for (const input of [url.toString(), url, new Request(url)]) {
+        await expect(window.fetch(input, { redirect: 'follow' })).rejects.toThrow();
+      }
     }
     expect(targetRequests).toBe(0);
-    // Requests without mobile proxy credentials retain normal redirect behavior.
+    // Requests without proxy credentials retain normal redirect behavior.
     setRuntimeExtraHeaders({});
     expect((await runtimeFetch(url)).ok).toBe(true);
     expect(targetRequests).toBe(1);
@@ -487,6 +557,15 @@ describe('runtimeFetch read coalescing', () => {
       expect(calls).toBe(2);
 
       calls = 0;
+      calls = 0;
+      // Settings reads → not coalesced: a reread after a file change must not join the older GET.
+      await Promise.all([
+        runtimeFetch('/api/config/settings?surface=web'),
+        runtimeFetch('/api/config/settings?surface=web'),
+      ]);
+      expect(calls).toBe(2);
+
+      calls = 0;
       // GET to an allowlisted path but carrying an AbortSignal → not coalesced.
       await Promise.all([
         runtimeFetch('/api/config/providers', { signal: AbortSignal.timeout(1000) }),
@@ -648,9 +727,15 @@ describe('runtimeFetch addresses isolated spaces', () => {
   });
 
   test('routes a rendered page answer to the session directory', async () => {
-    const seen = await capture('/api/openchamber/render/answer', undefined,
-      () => answerRenderedPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'A', data: {} }, REPO));
-    expect(seen.directory).toBe(encodeURIComponent(REPO));
+    const previous = useSessionUIStore.getState();
+    try {
+      useSessionUIStore.setState({ currentSessionId: 'ses_1', currentSessionDirectory: REPO });
+      const seen = await capture('/api/openchamber/render/answer', undefined,
+        () => answerRenderedPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'A', data: {} }));
+      expect(seen.directory).toBe(encodeURIComponent(REPO));
+    } finally {
+      useSessionUIStore.setState(previous, true);
+    }
   });
 
   test('leaves a directory header the caller set itself, so a request naming two directories reaches the server as it is', async () => {

@@ -1,3 +1,4 @@
+import type { ComponentType } from 'react';
 import type { FilePart, Metadata, ToolInput, ToolPart as ToolPartType, ToolState as ToolStateUnion } from '@/lib/opencode/model';
 import type { ToolPopupContent } from '../../types';
 
@@ -7,6 +8,7 @@ export type ToolStateWithMetadata = ToolStateUnion & { metadata?: Metadata; inpu
 
 export interface ToolPartProps {
     part: ToolPartType;
+    scriptSource?: ToolPartType;
     isExpanded: boolean;
     onToggle: (toolId: string) => void;
     isMobile: boolean;
@@ -23,3 +25,6 @@ export type ToolRowHeader = {
     durationUnknown?: boolean;
     stop?: { onStop: () => void; ariaLabel: string };
 };
+
+export type ToolRowContentProps = ToolPartProps & { header?: ToolRowHeader; subagentSessionId?: string };
+export type ToolRowControllerProps = ToolPartProps & { Content?: ComponentType<ToolRowContentProps> };

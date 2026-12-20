@@ -33,7 +33,7 @@ export interface CreateSessionGoalInput {
 
 const hasMessage = (value: unknown): value is { message?: unknown } => value != null;
 
-export const isPipelineCommand = (name: string): boolean => name.startsWith('pipeline-');
+export const isPipelineCommand = (name: string): boolean => name.toLowerCase().startsWith('pipeline-');
 
 export const allowsSessionGoalForPrompt = (text: string): boolean => {
   const prompt = text.trimStart();

@@ -6,13 +6,16 @@ import { DockedPanelSurfaceContext } from '@/hooks/usePageColors';
 import { ScrollShadow, ScrollShadowBands } from '@/components/ui/ScrollShadow';
 import { Button } from '@/components/ui/button';
 import { useUIStore } from '@/stores/useUIStore';
-import { WORK_STATUS_PANEL_WIDTH } from './useWorkStatusVisibility';
+import { WORK_STATUS_COLUMN_WIDTH, WORK_STATUS_PANEL_WIDTH } from './useWorkStatusVisibility';
 import { setWorkStatusColumn } from '@/components/layout/rightSlot';
 import { LAYOUT_ANIMATION_EASING } from '@/lib/layoutAnimation';
+import { panelSpringDuration } from '@/lib/motion/panelSpring';
+import { springCss } from '@/lib/motion/springs';
 import { useLayoutAnimationMs } from '@/hooks/useLayoutAnimationMs';
 import { WorkStatusSectionsDialog } from './WorkStatusSectionsDialog';
 import { WorkStatusSectionList } from './WorkStatusSectionList';
-import { getWorkStatusPanelPresentation } from './sections';
+import { getWorkStatusPanelPresentation, isWorkStatusSectionVisible } from './sections';
+import { useLoadSessionTodos } from './useLoadSessionTodos';
 import { useWorkStatusSectionLayout } from './useWorkStatusSectionLayout';
 import { WorkStatusPresenceProvider } from './presence';
 import { Icon } from '@/components/icon/Icon';
@@ -28,15 +31,23 @@ type Props = {
 };
 
 const PANEL_TRANSITION_EASING = LAYOUT_ANIMATION_EASING;
+const WORK_STATUS_SPRING = springCss({ duration: panelSpringDuration(WORK_STATUS_COLUMN_WIDTH), bounce: 0 });
 
 export const WorkStatusPanel: React.FC<Props> = ({ sessionId, directory, visible, reserved = false, besidePanel = false, repositoryEnabled = true, overlay = false }) => {
   const { t, direction } = useI18n();
-  const panelTransitionMs = useLayoutAnimationMs();
+  const baseTransitionMs = useLayoutAnimationMs();
+  const panelTransitionMs = baseTransitionMs > 0 ? (overlay ? baseTransitionMs : WORK_STATUS_SPRING.durationMs) : 0;
+  const panelTransitionEasing = overlay ? PANEL_TRANSITION_EASING : WORK_STATUS_SPRING.easing;
   const setScrollTop = useUIStore((state) => state.setWorkStatusScrollTop);
   const setOverlayOpen = useUIStore((state) => state.setWorkStatusOverlayOpen);
   const sectionLayout = useWorkStatusSectionLayout();
   const { allSectionsHidden } = sectionLayout;
   const [sectionsDialogOpen, setSectionsDialogOpen] = React.useState(false);
+  useLoadSessionTodos(
+    sessionId,
+    directory,
+    sectionsDialogOpen || (visible && isWorkStatusSectionVisible(sectionLayout.hiddenSections, 'tasks')),
+  );
   const [renderedSections, setRenderedSections] = React.useState(1);
   const frameRef = React.useRef<number | null>(null);
 
@@ -93,6 +104,7 @@ export const WorkStatusPanel: React.FC<Props> = ({ sessionId, directory, visible
   React.useEffect(() => {
     if (!overlay || !visible || sectionsDialogOpen) return undefined;
     const onPointerDown = (event: PointerEvent) => {
+      if (useUIStore.getState().isImagePreviewOpen) return;
       const target = event.target instanceof Element ? event.target : null;
       if (overlayRef.current?.contains(target)) return;
       if (target?.closest('[data-work-status-toggle]')) return;
@@ -100,7 +112,7 @@ export const WorkStatusPanel: React.FC<Props> = ({ sessionId, directory, visible
       setOverlayOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOverlayOpen(false);
+      if (event.key === 'Escape' && !event.defaultPrevented && !useUIStore.getState().isImagePreviewOpen) setOverlayOpen(false);
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown);
@@ -113,44 +125,41 @@ export const WorkStatusPanel: React.FC<Props> = ({ sessionId, directory, visible
   return (
     <aside
       ref={overlayRef}
+      data-theme-part="work-status"
       aria-label={t('chat.workStatus.ariaLabel')}
       aria-hidden={!interactive}
       inert={!interactive}
       className={cn(
-        'relative my-4 ms-2 me-4 flex shrink-0 flex-col self-start overflow-hidden',
-        'max-h-[calc(100%-2rem)]',
-        overlay && [
-          'absolute inset-e-3 top-3 z-30 mx-0 my-0',
-          'max-h-[calc(100%-1.5rem)]',
-        ],
+        'relative flex shrink-0 flex-col overflow-hidden',
+        overlay
+          ? 'oc-panel-edge absolute inset-e-3 top-3 z-30 max-h-[calc(100%-1.5rem)] rounded-xl'
+          : 'oc-status-column min-h-0 self-stretch bg-background transition-[width,opacity]',
         'motion-reduce:transition-none',
-        'oc-panel-edge rounded-xl',
-        !overlay && 'bg-background',
       )}
       data-edge-hidden={overlay && !interactive ? '' : undefined}
       data-edge-floating={overlay ? '' : undefined}
       style={{
         // external: https://drafts.csswg.org/filter-effects-2/#BackdropRoot Ancestor opacity below 1 blocks the glass from sampling the transcript.
-        width: WORK_STATUS_PANEL_WIDTH,
+        width: overlay ? WORK_STATUS_PANEL_WIDTH : visible && wantsColumn ? WORK_STATUS_COLUMN_WIDTH : 0,
         maxWidth: overlay ? 'calc(100% - 1.5rem)' : undefined,
         opacity: overlay || interactive ? 1 : 0,
         transform: overlay ? (visible ? 'translateY(0) scale(1)' : 'translateY(-6px) scale(0.98)') : undefined,
         transformOrigin: direction === 'rtl' ? 'top left' : 'top right',
-        transitionProperty: overlay ? 'transform, box-shadow' : 'opacity',
+        transitionProperty: overlay ? 'transform, box-shadow' : undefined,
         transitionDuration: `${panelTransitionMs}ms`,
-        transitionTimingFunction: PANEL_TRANSITION_EASING,
+        transitionTimingFunction: panelTransitionEasing,
         pointerEvents: interactive ? undefined : 'none',
       }}
     >
       <DockedPanelSurfaceContext.Provider value={!overlay}>
       <div
-        className={cn('relative flex min-h-0 flex-1 flex-col', overlay && 'oc-glass-panel')}
+        className={cn('relative flex min-h-0 flex-1 flex-col', overlay ? 'oc-glass-panel rounded-[inherit]' : 'border-s border-edge-muted')}
         style={overlay ? {
           opacity: interactive ? 1 : 0,
           transitionProperty: 'opacity',
           transitionDuration: `${panelTransitionMs}ms`,
           transitionTimingFunction: PANEL_TRANSITION_EASING,
-        } : undefined}
+        } : { width: WORK_STATUS_COLUMN_WIDTH }}
       >
       <Tooltip>
         <TooltipTrigger asChild>
@@ -158,9 +167,9 @@ export const WorkStatusPanel: React.FC<Props> = ({ sessionId, directory, visible
             type="button"
             aria-label={t('chat.workStatus.sections.open')}
             onClick={() => setSectionsDialogOpen(true)}
-            className="absolute inset-e-2 top-2 z-10 inline-flex h-6 items-center rounded px-1 text-muted-foreground transition-colors hover:text-foreground"
+            className={cn('absolute z-10 inline-flex h-6 items-center rounded px-1 text-muted-foreground transition-colors hover:text-foreground', overlay ? 'inset-e-2 top-2' : 'inset-e-3 top-3')}
           >
-            <Icon name="list-settings" className="size-[13px]" />
+            <Icon name="list-settings" className="size-[0.8125rem]" />
           </button>
         </TooltipTrigger>
         <TooltipContent side="bottom" sideOffset={6}>{t('chat.workStatus.sections.open')}</TooltipContent>
@@ -173,7 +182,7 @@ export const WorkStatusPanel: React.FC<Props> = ({ sessionId, directory, visible
         onScroll={handleScroll}
         size={24}
         surface={overlay ? undefined : 'var(--background)'}
-        className="oc-hide-scrollbar min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-2 [&>section:first-child>[data-work-status-heading]]:pe-7"
+        className={cn('oc-hide-scrollbar min-h-0 flex-1 overflow-y-auto overflow-x-hidden [&>section:first-child>[data-work-status-heading]]:pe-7', overlay ? 'p-2' : 'p-3')}
       >
         <WorkStatusSectionList
           sessionId={sessionId}

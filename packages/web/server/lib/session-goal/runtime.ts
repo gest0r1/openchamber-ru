@@ -1,35 +1,22 @@
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
-
 import { assertPromptResponse } from '../opencode/prompt-response.js';
 import { readObjective } from './objectives.js';
 import { isPipelineCommand } from './create.js';
 import { GOAL_REASON_CHAR_LIMIT, parseGoalMetadata, type SessionGoal } from './metadata.js';
 export type { SessionGoal } from './metadata.js';
 import { buildContinuationPrompt } from './continuation.js';
+import { extractAbortedAssistant, extractArchivedSession, extractSessionStatus, extractSessionUpdate, isArchivedSession } from './events.js';
+import { readAuditTimeoutMs, readGoalSettingsFile } from './audit-timeout.js';
 import { createGoalInterruptions, type GoalTick, type PersistSessionGoal } from './interruption.js';
-import {
-  buildJevAuditRequest,
-  buildSmallModelAuditPrompt,
-  decideProgress,
-  readJevAnswers,
-  readSmallModelAnswers,
-} from './audit.js';
-import { readMergedSettingsSync } from '../settings/settings-files.js';
+import { createGoalRecovery } from './recovery.js';
+import { createGoalAudit, type GoalAuditOptions, type GoalChecker } from './audit-runner.js';
 import { createSessionActivityProbe } from '../opencode/session-activity.js';
 import { unwrapOpenCodeResponse } from '../opencode/response-envelope.js';
 import { isOperatorChildSession, sessionParentId } from '../session-lineage.js';
 import { isRecord, isString } from '../shared/object-guards.js';
 import type { JsonObject, JsonValue } from '../shared/json-values.js';
 import type { SessionActivityOptions } from '../opencode/session-activity.js';
-import type { ClassifierEndpoint } from '../routing/classifier.js';
-import type { createJevClient } from '../routing/jev.js';
-import type { generateSmallModelText } from '../small-model/index.js';
 import type { SessionMetadata } from '../openchamber-sessions/session-metadata-store.js';
-import type { AuditInput } from './audit.js';
 
-type GoalChecker = 'classifier' | 'small-model';
 type SettledGoalStatus = 'blocked' | 'budgetLimited' | 'complete';
 
 interface GoalSettings {
@@ -50,11 +37,7 @@ interface GoalSettlement extends GoalSession, Partial<Pick<SessionGoal, 'tokensU
   isCurrent?: (() => boolean) | null;
 }
 
-interface GoalRuntimeOptions extends Pick<SessionActivityOptions, 'buildOpenCodeUrl' | 'getOpenCodeAuthHeaders'> {
-  getSmallModelService: () => Promise<{ generateSmallModelText: typeof generateSmallModelText }>;
-  classifierEndpoint?: () => Promise<ClassifierEndpoint | null>;
-  jev?: Pick<ReturnType<typeof createJevClient>, 'ask'> | null;
-  getChecker?: () => GoalChecker;
+interface GoalRuntimeOptions extends Pick<SessionActivityOptions, 'buildOpenCodeUrl' | 'getOpenCodeAuthHeaders'>, GoalAuditOptions {
   emitGoalNotification?: (notification: GoalSession & { status: SettledGoalStatus }) => void;
   isEnabled?: () => boolean;
   idleQuietMs?: number;
@@ -72,6 +55,8 @@ export interface SessionGoalRuntime {
   notifyGoalChanged: (sessionId: string, directory: string, metadata: SessionMetadataInput) => Promise<void>;
   beforeCommand: (sessionId: string, name: string, directory?: string) => Promise<void>;
   recoverActiveGoals: () => Promise<void>;
+  cancelRecovery: () => void;
+  hasLiveWork: () => boolean;
   stop: () => void;
 }
 
@@ -80,6 +65,7 @@ interface GoalFetchOptions {
   method?: 'GET' | 'POST';
   body?: { text: string };
   query?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 interface GoalRequestHeaders {
@@ -102,15 +88,8 @@ const hasErrorFields = (value: unknown): value is { message?: unknown; statusCod
 const positiveNumber = (value: unknown): value is number => isFiniteNumber(value) && value > 0;
 const errorDetail = (cause: unknown) => (hasErrorFields(cause) ? cause.message : undefined) || cause;
 
-const OPENCHAMBER_SETTINGS_FILE = path.join(
-  process.env.OPENCHAMBER_DATA_DIR
-    ? path.resolve(process.env.OPENCHAMBER_DATA_DIR)
-    : path.join(os.homedir(), '.config', 'openchamber'),
-  'settings.json',
-);
-
 const readGoalSettings = (): GoalSettings => {
-  const settings = readMergedSettingsSync({ fs, path, settingsFilePath: OPENCHAMBER_SETTINGS_FILE });
+  const settings = readGoalSettingsFile();
   return {
     enabled: settings.sessionGoalEnabled !== false,
     checker: settings.sessionGoalChecker === 'classifier' ? 'classifier' : 'small-model',
@@ -123,7 +102,6 @@ const isSessionGoalEnabled = () => readGoalSettings().enabled;
 const IDLE_QUIET_MS = 3_000;
 const ACTIVITY_RECHECK_MS = 15_000;
 const BACKGROUND_SHELL_WAIT_MS = 30 * 60 * 1000;
-const RECOVERY_SESSION_LIMIT = 50;
 const KICKOFF_QUIET_MS = 3_000;
 const RESUME_KICKOFF_MS = 250;
 const FETCH_TIMEOUT_MS = 10_000;
@@ -136,41 +114,6 @@ export const normalizeMaxAutoTurns = (value: JsonValue | undefined) => (
   isInteger(value) && value >= 1 && value <= MAX_AUTO_TURNS_LIMIT ? value : DEFAULT_MAX_AUTO_TURNS
 );
 const AUDIT_FAIL_LIMIT = 2;
-
-const extractSessionStatus = (payload: JsonObject | undefined) => {
-  if (!payload || payload.type !== 'session.status') return null;
-  const properties = jsonFields(payload.properties) ?? {};
-  const status = jsonFields(properties.status) ?? {};
-  const info = jsonFields(properties.info) ?? {};
-  const sessionId = isString(properties.sessionID) ? properties.sessionID.trim() : '';
-  const type = isString(status.type)
-    ? status.type.trim()
-    : (isString(info.type) ? info.type.trim() : '');
-  if (!sessionId || !type) return null;
-  const directory = isString(properties.directory) && properties.directory
-    ? properties.directory
-    : (isString(info.directory) ? info.directory : '');
-  return { sessionId, type, directory };
-};
-
-const extractAbortedAssistant = (payload: JsonObject | undefined) => {
-  if (!payload || payload.type !== 'session.idle') return null;
-  const properties = jsonFields(payload.properties);
-  if (!properties || properties.aborted !== true) return null;
-  if (!isString(properties.sessionID) || !properties.sessionID) return null;
-  return { sessionId: properties.sessionID };
-};
-
-const extractSessionUpdate = (payload: JsonObject | undefined) => {
-  if (!payload || payload.type !== 'session.updated') return null;
-  const info = jsonFields(jsonFields(payload.properties)?.info);
-  if (!info || !isString(info.id) || !info.id) return null;
-  return {
-    sessionId: info.id,
-    directory: isString(info.directory) ? info.directory : '',
-    parentID: isString(info.parentID) ? info.parentID : '',
-  };
-};
 
 interface LoopInfo {
   id: string;
@@ -339,12 +282,14 @@ export const createSessionGoalRuntime = ({
   kickoffQuietMs = KICKOFF_QUIET_MS,
   recheckMs = ACTIVITY_RECHECK_MS,
   getMaxAutoTurns = () => readGoalSettings().maxAutoTurns,
+  getAuditTimeoutMs = readAuditTimeoutMs,
   persistSessionGoal = null,
   readSessionMetadata = null,
 }: GoalRuntimeOptions): SessionGoalRuntime => {
+  const runAudit = createGoalAudit({ classifierEndpoint, getAuditTimeoutMs, getChecker, getSmallModelService, jev });
   const timers = new Map<string, TimerEntry>();
   const inflight = new Set<string>();
-  const readAttempts = new Map<string, GoalTick & { failures: number; activityFailures: number; replyWaits: number }>();
+  const readAttempts = new Map<string, GoalTick & { failures: number; activityFailures: number; replyWaits: number; audit?: AbortController }>();
   let stopped = false;
   const interruptions = createGoalInterruptions({
     persistSessionGoal, parseGoalMetadata, recheckMs, onSettled: (sessionId) => rearmPending(sessionId),
@@ -358,7 +303,18 @@ export const createSessionGoalRuntime = ({
     }
   };
 
-  const openCodeFetch = async (fetchPath: string, { directory, method = 'GET', body, query }: GoalFetchOptions = {}) => {
+  const dropAttempt = (sessionId: string) => {
+    readAttempts.get(sessionId)?.audit?.abort();
+    readAttempts.delete(sessionId);
+  };
+
+  const pauseGoal = (sessionId: string, directory: string, reason: 'abort' | 'archive') => {
+    dropAttempt(sessionId);
+    clearTimer(sessionId);
+    interruptions.pause(sessionId, directory, reason);
+  };
+
+  const openCodeFetch = async (fetchPath: string, { directory, method = 'GET', body, query, signal }: GoalFetchOptions = {}) => {
     const base = buildOpenCodeUrl(fetchPath, '');
     const params = new URLSearchParams(query || {});
     if (directory) params.set('directory', directory);
@@ -369,11 +325,14 @@ export const createSessionGoalRuntime = ({
     const headers = { ...acceptHeaders, ...getOpenCodeAuthHeaders() };
     const requestBody: Pick<RequestInit, 'body'> = {};
     if (body) requestBody.body = JSON.stringify(body);
+    const fetchSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
+      : AbortSignal.timeout(FETCH_TIMEOUT_MS);
     const response = await fetch(url, {
       method,
       headers,
       ...requestBody,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal: fetchSignal,
     });
     if (method === 'POST' && fetchPath.endsWith('/prompt')) {
       await assertPromptResponse(response, 'session.prompt');
@@ -458,73 +417,6 @@ export const createSessionGoalRuntime = ({
     }
   };
 
-  const checkWithJev = async ({ objective, answer, sessionId }: AuditInput & { sessionId: JsonValue }) => {
-    const endpoint = await classifierEndpoint();
-    if (!endpoint || !jev) return null;
-    try {
-      const { answers } = await jev.ask(buildJevAuditRequest({ objective, answer }), endpoint);
-      const scores = readJevAnswers(answers);
-      if (!scores) {
-        console.warn('[session-goal] progress check: Jev left a question unanswered', { sessionId });
-        return null;
-      }
-      return { scores, evaluationProviderID: '', evaluationModelID: endpoint.model };
-    } catch (error) {
-      console.warn('[session-goal] progress check: Jev failed:', errorDetail(error));
-      return null;
-    }
-  };
-
-  const checkWithSmallModel = async ({ objective, answer, directory, lastAssistantInfo }: AuditInput & { directory: string; lastAssistantInfo: AssistantInfo }) => {
-    let service;
-    try {
-      service = await getSmallModelService();
-    } catch {
-      return null;
-    }
-    try {
-      const generated = await service.generateSmallModelText({
-        prompt: buildSmallModelAuditPrompt({ objective, answer }),
-        directory,
-        sessionID: isString(lastAssistantInfo.sessionID) ? lastAssistantInfo.sessionID : undefined,
-        preferredProviderID: isString(lastAssistantInfo.providerID) ? lastAssistantInfo.providerID : undefined,
-        preferredModelID: isString(lastAssistantInfo.modelID) ? lastAssistantInfo.modelID : undefined,
-      });
-      const scores = readSmallModelAnswers(generated?.text);
-      if (!scores) {
-        console.warn('[session-goal] progress check: small model reply is not the asked-for JSON', {
-          sessionId: lastAssistantInfo?.sessionID ?? null,
-          provider: generated?.providerID ?? null,
-          model: generated?.modelID ?? null,
-          outputChars: String(generated?.text ?? '').length,
-        });
-        return null;
-      }
-      return { scores, evaluationProviderID: generated.providerID, evaluationModelID: generated.modelID };
-    } catch (error) {
-      if (Number(hasErrorFields(error) ? error.statusCode : undefined) !== 404) {
-        console.warn('[session-goal] progress check: small model failed:', errorDetail(error));
-      }
-      return null;
-    }
-  };
-
-  const runAudit = async ({ goal, assistantText, directory, lastAssistantInfo }: { goal: SessionGoal; assistantText: string; directory: string; lastAssistantInfo: AssistantInfo }) => {
-    const input = { objective: goal.objective, answer: assistantText };
-    const sessionId = lastAssistantInfo?.sessionID ?? null;
-    const checked = (getChecker() === 'classifier' ? await checkWithJev({ ...input, sessionId }) : null)
-      ?? await checkWithSmallModel({ ...input, directory, lastAssistantInfo });
-    if (!checked) return null;
-    const verdict = decideProgress(checked.scores);
-    console.log('[session-goal:diagnostic] progress check', {
-      sessionId,
-      model: checked.evaluationModelID || null,
-      scores: checked.scores,
-      verdict,
-    });
-    return { verdict, evaluationProviderID: checked.evaluationProviderID, evaluationModelID: checked.evaluationModelID };
-  };
-
   const sendContinuation = async ({ sessionId, directory, goal }: GoalSession) => {
     await openCodeFetch(`/api/session/${encodeURIComponent(sessionId)}/prompt`, {
       directory,
@@ -566,9 +458,12 @@ export const createSessionGoalRuntime = ({
     }
     attempt.failures = 0;
     if (sessionParentId(session) && !isOperatorChildSession(session)) return;
-
     const goal = await readGoal(sessionId);
     if (!isCurrent() || !goal || goal.status !== 'active') return;
+    if (isArchivedSession(session) && goal.statusReason !== 'resumed') {
+      pauseGoal(sessionId, directory, 'archive');
+      return;
+    }
     attempt.goalId = goal.id;
 
     const retryActivity = async () => {
@@ -585,8 +480,8 @@ export const createSessionGoalRuntime = ({
       });
     };
 
-    const awaitContinuationReply = async () => {
-      if (!(goal.auditFailStreak > 0 || goal.statusReason === 'resumed') || !isCurrent()) return;
+    const awaitReply = async (tailIsNote: boolean) => {
+      if ((tailIsNote && !(goal.auditFailStreak > 0 || goal.statusReason === 'resumed')) || !isCurrent()) return;
       attempt.replyWaits += 1;
       if (attempt.replyWaits <= SESSION_READ_RETRIES) {
         armTimer(sessionId, directory, recheckMs * (2 ** (attempt.replyWaits - 1)));
@@ -594,7 +489,7 @@ export const createSessionGoalRuntime = ({
       }
       await settleGoal({
         sessionId, directory, goal, status: 'blocked',
-        statusReason: 'The continuation produced no reply to check. Send a message, or Resume to check again.',
+        statusReason: 'The last turn left no reply to check. Send a message, or Resume to check again.',
         isCurrent,
       });
     };
@@ -647,7 +542,7 @@ export const createSessionGoalRuntime = ({
     const messages = await fetchRecentMessages(sessionId, directory);
     if (!isCurrent()) return;
     if (!messages) {
-      if (goal.auditFailStreak > 0) await retryActivity();
+      await retryActivity();
       return;
     }
 
@@ -675,7 +570,7 @@ export const createSessionGoalRuntime = ({
       lastMessageInfo?.role === 'user'
       || (lastAssistantInfo && !(Number(lastAssistantInfo.time.completed) > 0) && !lastAssistantInfo.error)
     ) {
-      await awaitContinuationReply();
+      await awaitReply(lastMessageInfo?.role === 'user' && lastMessageInfo.synthetic);
       return;
     }
 
@@ -798,8 +693,14 @@ export const createSessionGoalRuntime = ({
     let audit = null;
     let auditFailStreak = goal.auditFailStreak;
     if (!(lastAssistantInfo.summary === true || abortedTail || lengthTail)) {
-      audit = await runAudit({ goal: { ...goal, objective: effectiveObjective }, assistantText, directory, lastAssistantInfo: executionInfo ?? lastAssistantInfo });
-      if (!isCurrent()) return;
+      const controller = new AbortController();
+      attempt.audit = controller;
+      try {
+        audit = await runAudit({ objective: effectiveObjective, assistantText, directory, lastAssistantInfo: executionInfo ?? lastAssistantInfo, lifecycle: controller.signal });
+        if (!isCurrent() || controller.signal.aborted) return;
+      } finally {
+        delete attempt.audit;
+      }
 
       if (!audit) {
         auditFailStreak += 1;
@@ -912,13 +813,13 @@ export const createSessionGoalRuntime = ({
     interruptions.notifyGoalChanged(sessionId, goal);
     if (!goal || goal.status !== 'active') {
       interruptions.cancelPause(sessionId);
-      readAttempts.delete(sessionId);
+      dropAttempt(sessionId);
       clearTimer(sessionId);
       return;
     }
-    if (goal.turnsUsed !== 0 && goal.statusReason !== 'resumed') return;
+    if (goal.turnsUsed !== 0 && goal.statusReason !== 'resumed' && !readAttempts.get(sessionId)?.audit) return;
     interruptions.cancelPause(sessionId);
-    readAttempts.delete(sessionId);
+    dropAttempt(sessionId);
     clearTimer(sessionId);
 
     let resolved = directory;
@@ -931,27 +832,14 @@ export const createSessionGoalRuntime = ({
     armTimer(sessionId, resolved, goal.statusReason === 'resumed' ? RESUME_KICKOFF_MS : kickoffQuietMs);
   };
 
-  const recoverActiveGoals = async () => {
-    if (stopped || !isWired() || !isEnabled()) return;
-    const page = await openCodeFetch('/api/session', {
-      query: { parentID: 'null', archived: 'false', order: 'desc', limit: String(RECOVERY_SESSION_LIMIT) },
-    }).catch((cause: unknown) => {
-      console.warn('[session-goal] recovery: session list failed:', errorDetail(cause));
-      return null;
-    });
-    const data = jsonFields(page)?.data;
-    const sessions = isJsonArray(data) ? data : [];
-    for (const record of sessions) {
-      if (stopped) return;
-      const session = jsonFields(record);
-      const sessionId = isString(session?.id) ? session.id : '';
-      if (!sessionId || timers.has(sessionId) || inflight.has(sessionId)) continue;
-      if (parseGoalMetadata(session)?.status !== 'active') continue;
-      const location = jsonFields(session?.location);
-      const directory = isString(location?.directory) ? location.directory : '';
-      armTimer(sessionId, directory, kickoffQuietMs);
-    }
-  };
+  const recovery = createGoalRecovery({
+    fetchSessions: (query, signal) => openCodeFetch('/api/session', { query, signal }),
+    canRun: () => !stopped && isWired() && isEnabled(),
+    isTracked: (sessionId) => timers.has(sessionId) || inflight.has(sessionId),
+    isActiveGoal: (session) => parseGoalMetadata(session)?.status === 'active',
+    arm: (sessionId, directory) => armTimer(sessionId, directory, kickoffQuietMs),
+    warn: (message, cause) => console.warn(message, errorDetail(cause)),
+  });
 
   let parkedNoticeLogged = false;
   const processPayload: SessionGoalRuntime['processPayload'] = (rawPayload, directoryHint = '') => {
@@ -967,16 +855,20 @@ export const createSessionGoalRuntime = ({
     const payload = jsonFields(rawPayload);
     const aborted = extractAbortedAssistant(payload);
     if (aborted && !interruptions.isSupersededStop(aborted.sessionId)) {
-      readAttempts.delete(aborted.sessionId);
-      clearTimer(aborted.sessionId);
-      interruptions.pause(aborted.sessionId, directoryHint);
+      pauseGoal(aborted.sessionId, directoryHint, 'abort');
+      return;
+    }
+
+    const archivedId = extractArchivedSession(payload);
+    if (archivedId) {
+      pauseGoal(archivedId, directoryHint, 'archive');
       return;
     }
 
     const status = extractSessionStatus(payload);
     if (status) {
       interruptions.notifyStatus(status.sessionId, status.type);
-      readAttempts.delete(status.sessionId);
+      dropAttempt(status.sessionId);
       const statusDirectory = status.directory || directoryHint;
       if (status.type === 'idle') {
         armTimer(status.sessionId, statusDirectory, idleQuietMs);
@@ -1012,10 +904,10 @@ export const createSessionGoalRuntime = ({
 
   const stop = () => {
     stopped = true;
-    for (const { timer } of timers.values()) {
-      clearTimeout(timer ?? undefined);
-    }
+    recovery.cancel();
+    for (const { timer } of timers.values()) clearTimeout(timer ?? undefined);
     timers.clear();
+    for (const attempt of readAttempts.values()) attempt.audit?.abort();
     readAttempts.clear();
     interruptions.stop();
   };
@@ -1026,5 +918,5 @@ export const createSessionGoalRuntime = ({
     await interruptions.pauseForCommand(sessionId, directory);
   };
 
-  return { processPayload, notifyGoalChanged, beforeCommand, recoverActiveGoals, stop };
+  return { processPayload, notifyGoalChanged, beforeCommand, recoverActiveGoals: recovery.recover, cancelRecovery: recovery.cancel, hasLiveWork: () => inflight.size > 0 || timers.size > 0, stop };
 };

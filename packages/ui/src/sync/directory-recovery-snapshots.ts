@@ -1,6 +1,7 @@
 import type { SyncEvent } from "@/lib/opencode/events"
 import type { FormRequest, PermissionRequest, SessionStatus } from "@/lib/opencode/model"
 import { withPromptsInFlight } from "./prompts-in-flight"
+import { blockingRequestKey } from "./scoped-blocking-requests"
 import type { State } from "./types"
 
 export type DirectoryRecoverySource = { getState: () => State }
@@ -13,22 +14,50 @@ export function recordDirectoryRecoveryEvent(source: DirectoryRecoverySource, ev
   if (listeners) for (const listener of listeners) listener(event)
 }
 
-async function withRecoveryObserver<T>(
+function observeDirectoryRecoveryEvents(
   source: DirectoryRecoverySource,
   observer: RecoveryObserver,
-  read: () => Promise<T>,
-): Promise<T> {
+): () => void {
   let listeners = observers.get(source)
   if (!listeners) {
     listeners = new Set()
     observers.set(source, listeners)
   }
   listeners.add(observer)
+  return () => {
+    listeners.delete(observer)
+    if (listeners.size === 0) observers.delete(source)
+  }
+}
+
+async function withRecoveryObserver<T>(
+  source: DirectoryRecoverySource,
+  observer: RecoveryObserver,
+  read: () => Promise<T>,
+): Promise<T> {
+  const stop = observeDirectoryRecoveryEvents(source, observer)
   try {
     return await read()
   } finally {
-    listeners.delete(observer)
-    if (listeners.size === 0) observers.delete(source)
+    stop()
+  }
+}
+
+export function watchDirectoryPermissionReplies(source: DirectoryRecoverySource) {
+  const replied = new Map<string, Set<string>>()
+  const stop = observeDirectoryRecoveryEvents(source, (event) => {
+    if (event.type === "permission.replied") {
+      const { sessionID, requestID } = event.properties
+      const requests = replied.get(sessionID) ?? new Set<string>()
+      requests.add(requestID)
+      replied.set(sessionID, requests)
+    } else if (event.type === "permission.asked") {
+      replied.get(event.properties.sessionID)?.delete(event.properties.id)
+    }
+  })
+  return {
+    has: (permission: PermissionRequest) => replied.get(permission.sessionID)?.has(permission.id) ?? false,
+    stop,
   }
 }
 
@@ -76,10 +105,10 @@ export function readDirectoryStatusSnapshot(
 }
 
 type BlockingRequest = { id: string; sessionID: string }
-type BlockingMutation<T> = { id: string; request: T | null }
+type BlockingMutation<T> = { id: string; sessionID: string; request: T | null }
 
 const indexRequests = <T extends BlockingRequest>(groups: Record<string, T[]>) => (
-  new Map(Object.values(groups).flatMap((requests) => requests.map((request) => [request.id, request] as const)))
+  new Map(Object.values(groups).flatMap((requests) => requests.map((request) => [blockingRequestKey(request.sessionID, request.id), request] as const)))
 )
 
 function readBlockingSnapshot<T extends BlockingRequest>(
@@ -93,12 +122,13 @@ function readBlockingSnapshot<T extends BlockingRequest>(
   const removedSessions = new Set<string>()
   return withRecoveryObserver(source, (event) => {
     const change = mutation(event)
-    if (change) changes.set(change.id, change.request)
+    if (change) changes.set(blockingRequestKey(change.sessionID, change.id), change.request)
     const removed = removedSessionID(event)
     if (removed) removedSessions.add(removed)
   }, async () => {
     const fetched = await read()
-    const snapshot = new Map(fetched.filter((request) => request.id && request.sessionID).map((request) => [request.id, request]))
+    const snapshot = new Map(fetched.filter((request) => request.id && request.sessionID)
+      .map((request) => [blockingRequestKey(request.sessionID, request.id), request]))
     const current = indexRequests(currentGroups())
     for (const id of before.keys()) if (!current.has(id)) snapshot.delete(id)
     for (const [id, request] of current) if (before.get(id) !== request) snapshot.set(id, request)
@@ -119,16 +149,16 @@ function readBlockingSnapshot<T extends BlockingRequest>(
 
 export const readDirectoryPermissionSnapshot = (source: DirectoryRecoverySource, read: () => Promise<PermissionRequest[]>) => (
   readBlockingSnapshot(source, () => source.getState().permission, read, (event) => {
-    if (event.type === "permission.asked") return { id: event.properties.id, request: event.properties }
-    if (event.type === "permission.replied") return { id: event.properties.requestID, request: null }
+    if (event.type === "permission.asked") return { id: event.properties.id, sessionID: event.properties.sessionID, request: event.properties }
+    if (event.type === "permission.replied") return { id: event.properties.requestID, sessionID: event.properties.sessionID, request: null }
   })
 )
 
 export const readDirectoryFormSnapshot = (source: DirectoryRecoverySource, read: () => Promise<FormRequest[]>) => (
   readBlockingSnapshot(source, () => source.getState().form, read, (event) => {
-    if (event.type === "form.created") return { id: event.properties.form.id, request: event.properties.form }
+    if (event.type === "form.created") return { id: event.properties.form.id, sessionID: event.properties.form.sessionID, request: event.properties.form }
     if (event.type === "form.settled") {
-      return { id: event.properties.formID, request: null }
+      return { id: event.properties.formID, sessionID: event.properties.sessionID, request: null }
     }
   })
 )

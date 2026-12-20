@@ -1,22 +1,59 @@
+import * as net from 'node:net';
 import { spawnOwnedProcess } from './owned-process';
-import { registerManagedProcess, unregisterManagedProcess } from './opencodeProcessRegistry';
+import type { ManagedProcessRegistry } from './opencodeProcessRegistry';
+import { canUseDarwinProcessLease } from '../../web/server/lib/opencode/darwin-process-lease.js';
 
-export function spawnManagedOpenCodeProcess(
+export async function allocateManagedOpenCodePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer();
+
+    server.once('error', (error) => {
+      reject(error);
+    });
+
+    server.once('listening', () => {
+      const address = server.address();
+      const port = address && typeof address === 'object' ? address.port : 0;
+      server.close(() => {
+        if (port > 0) {
+          resolve(port);
+          return;
+        }
+        reject(new Error('Failed to allocate OpenCode port'));
+      });
+    });
+
+    server.listen(0, '127.0.0.1');
+  });
+}
+
+export async function spawnManagedOpenCodeProcess(
   binary: string,
   args: string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv; port: number; timeoutMs: number; signal: AbortSignal; sourceBinary: string; appBundleHint: string; stdinLeaseGraceMs?: number },
+  options: { registry: ManagedProcessRegistry; cwd: string; env: NodeJS.ProcessEnv; port: number; timeoutMs: number; signal: AbortSignal; sourceBinary: string; appBundleHint: string; stdinLeaseGraceMs?: number },
 ) {
   options.signal.throwIfAborted();
-  const owned = spawnOwnedProcess(binary, args, { cwd: options.cwd, env: options.env, stdinLeaseGraceMs: options.stdinLeaseGraceMs });
-  const registration = registerManagedProcess({
-    pid: owned.child.pid, ownerPid: process.pid, port: options.port, binary: options.sourceBinary, runtime: 'vscode',
+  const darwinLease = process.platform === 'darwin' && await canUseDarwinProcessLease(options);
+  const darwinDirect = process.platform === 'darwin' && !darwinLease;
+  options.signal.throwIfAborted();
+  const owned = spawnOwnedProcess(binary, args, { cwd: options.cwd, env: options.env, stdinLeaseGraceMs: options.stdinLeaseGraceMs, darwinLease, darwinDirect });
+  const registration = options.registry.registerManagedProcess({
+    child: owned.child, ownerPid: process.pid, port: options.port, binary, runtime: 'vscode', darwinLease, darwinDirect,
   });
   let closing: Promise<void> | null = null;
+  const exited = () => owned.child.exitCode !== null || owned.child.signalCode !== null;
   const close = () => {
     if (!closing) closing = (async () => {
+      const exitedBeforeClose = exited();
       await registration;
-      await owned.terminate();
-      await unregisterManagedProcess(owned.child.pid);
+      try {
+        await owned.terminate();
+      } catch (error) {
+        if (!exitedBeforeClose) throw error;
+        console.warn('[opencode] OpenCode exited, but its cleanup did not finish; keeping its registry record:', error instanceof Error ? error.message : error);
+        return;
+      }
+      if (!darwinLease && !darwinDirect) await options.registry.unregisterManagedProcess(owned.child.pid, owned.child);
     })();
     return closing;
   };
@@ -64,5 +101,8 @@ export function spawnManagedOpenCodeProcess(
     await close();
     throw error;
   });
-  return { get url() { return url; }, ready, close };
+  const unexpectedExit = new Promise<{ code: number | null } | null>((resolve) => {
+    owned.child.once('exit', (code) => resolve(closing ? null : { code }));
+  });
+  return { get url() { return url; }, get exited() { return exited(); }, ready, close, unexpectedExit };
 }

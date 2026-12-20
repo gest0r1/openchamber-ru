@@ -3,15 +3,19 @@ import { toast } from 'sonner';
 
 import { Icon } from '@/components/icon/Icon';
 import { Button } from '@/components/ui/button';
+import { buttonVariants } from '@/components/ui/button-variants';
+import { DictationStatusControls } from '@/components/dictation/DictationStatusControls';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useOptionalThemeSystem } from '@/contexts/useThemeSystem';
 import { useMessageSelectionEscape } from '@/hooks/useMessageSelectionLifetime';
 import { useRuntimeAPIs } from '@/hooks/useRuntimeAPIs';
+import { useOwnSlotComposerRecording } from '@/lib/dictation/composerRecording';
 import { useI18n } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { useMessageSelectionKeys, useMessageSelectionStore } from '@/stores/useMessageSelectionStore';
 import { useLoadedSessionMessageRecords, useSessionMessageRecordsForExport } from '@/sync/use-sync';
 import { copySelectionMarkdown, pickSelectedUnits, saveSelectionImage } from './selectionExport';
+import { imageDeliveryToast, selectionImageExportLabelKey, useImageExportTarget } from '../message/imageExportTarget';
 
 type MessageSelectionBarProps = {
     sessionId: string;
@@ -37,10 +41,12 @@ export const MessageSelectionBar: React.FC<MessageSelectionBarProps> = ({ sessio
     const keys = useMessageSelectionKeys(sessionId);
     const vscode = useRuntimeAPIs().vscode;
     const theme = useOptionalThemeSystem()?.currentTheme;
+    const imageExportTarget = useImageExportTarget();
     const readLoadedRecords = useLoadedSessionMessageRecords();
     const loadCompleteRecords = useSessionMessageRecordsForExport();
     const [busy, setBusy] = React.useState<ExportKind | null>(null);
     const barRef = React.useRef<HTMLDivElement>(null);
+    const recording = useOwnSlotComposerRecording();
     useMessageSelectionEscape(sessionId);
 
     const end = React.useCallback(() => useMessageSelectionStore.getState().end(sessionId), [sessionId]);
@@ -82,9 +88,11 @@ export const MessageSelectionBar: React.FC<MessageSelectionBarProps> = ({ sessio
                     syntaxStyle: column?.closest('.chat-scroll')?.querySelector('[data-markdown-content]')?.getAttribute('style') ?? null,
                     theme,
                     vscode,
+                    target: imageExportTarget,
                 });
-                if (result === 'canceled') return;
-                toast.success(t('chat.messageBody.toast.imageSaved'));
+                const outcome = imageDeliveryToast(result);
+                if (outcome) toast[outcome.tone](t(outcome.key));
+                if (result.canceled || (!result.saved && !result.copied)) return;
             }
             useMessageSelectionStore.getState().endSelection(selectionId);
         } catch (error) {
@@ -93,10 +101,12 @@ export const MessageSelectionBar: React.FC<MessageSelectionBarProps> = ({ sessio
         } finally {
             setBusy(null);
         }
-    }, [busy, keys.size, resolveUnits, t, theme, vscode]);
+    }, [busy, imageExportTarget, keys.size, resolveUnits, t, theme, vscode]);
 
     const nothingSelected = keys.size === 0;
     const buttonSize = isMobile ? 'lg' : 'default';
+    const iconOnly = isMobile && recording !== null;
+    const truncateImageLabel = isMobile && imageExportTarget !== 'file' && !iconOnly;
     return (
         <div
             ref={barRef}
@@ -128,27 +138,42 @@ export const MessageSelectionBar: React.FC<MessageSelectionBarProps> = ({ sessio
                     ? t('chat.messageSelection.empty')
                     : isMobile ? keys.size : t('chat.messageSelection.count', { count: keys.size })}
             </span>
+            {recording ? (
+                <span className="flex min-w-0 shrink-0 items-center gap-1.5 text-muted-foreground">
+                    <DictationStatusControls
+                        view={recording.view}
+                        actions={recording.actions}
+                        buttonClassName={buttonVariants({ variant: 'ghost', size: 'icon', className: cn('text-muted-foreground hover:text-foreground', isMobile && 'size-9') })}
+                    />
+                </span>
+            ) : null}
             <Button
                 type="button"
                 variant="outline"
-                size={buttonSize}
-                className="shrink-0"
+                size={iconOnly ? 'icon' : buttonSize}
+                className={cn('shrink-0', iconOnly && 'size-9')}
+                aria-label={iconOnly ? t('chat.messageSelection.copyMarkdown') : undefined}
                 disabled={nothingSelected || busy !== null}
                 onClick={() => void runExport('markdown')}
             >
                 {busy === 'markdown' ? <Icon name="loader-4" className="size-4 animate-spin" /> : <Icon name="file-copy" className="size-4" />}
-                {t(isMobile ? 'chat.messageSelection.copyMarkdownShort' : 'chat.messageSelection.copyMarkdown')}
+                {iconOnly ? null : t(isMobile ? 'chat.messageSelection.copyMarkdownShort' : 'chat.messageSelection.copyMarkdown')}
             </Button>
             <Button
                 type="button"
                 variant="default"
-                size={buttonSize}
-                className="shrink-0"
+                size={iconOnly ? 'icon' : buttonSize}
+                className={cn(truncateImageLabel ? 'min-w-0' : 'shrink-0', iconOnly && 'size-9')}
+                aria-label={iconOnly ? t(selectionImageExportLabelKey(imageExportTarget, false)) : undefined}
                 disabled={nothingSelected || busy !== null}
                 onClick={() => void runExport('image')}
             >
-                {busy === 'image' ? <Icon name="loader-4" className="size-4 animate-spin" /> : <Icon name="image-download" className="size-4" />}
-                {t(isMobile ? 'chat.messageSelection.saveImageShort' : 'chat.messageSelection.saveImage')}
+                {busy === 'image' ? <Icon name="loader-4" className="size-4 animate-spin" /> : <Icon name={imageExportTarget === 'clipboard' ? 'file-copy' : 'image-download'} className="size-4" />}
+                {iconOnly ? null : (
+                    <span className={truncateImageLabel ? 'truncate' : undefined}>
+                        {t(selectionImageExportLabelKey(imageExportTarget, isMobile))}
+                    </span>
+                )}
             </Button>
         </div>
     );

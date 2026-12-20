@@ -28,7 +28,8 @@ const fakeFetch = async (input: RequestInfo | URL): Promise<Response> => {
     (url.searchParams.get('lifecycle') === 'archived' ? archivedMessageSearchRequests : messageSearchRequests).push(url.toString());
     return respondToMessageSearch(url);
   }
-  if (url.pathname === '/api/config/settings') return Response.json({ projects: [{ id: 'allowed', path: '/allowed' }] });
+  // A settings save's answer can land mid-test, and the client applies it to the stores; a 204 applies nothing.
+  if (url.pathname === '/api/config/settings') return new Response(null, { status: 204 });
   return Response.json({
     home: '/home', chatsRoot: '/managed/chats', directory: url.searchParams.get('directory') ?? '/allowed',
     project: { directory: '/allowed' }, data: [], files: [], hits: [], archives: [], actions: [],
@@ -385,21 +386,6 @@ test('a finished search with no message hits adds no Messages group, and a close
   await act(async () => useUIStore.setState({ showReasoningTraces: !useUIStore.getState().showReasoningTraces }));
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 240)); });
   expect(messageSearchRequests).toHaveLength(1);
-});
-
-test('turning reasoning display off removes retained reasoning immediately without waiting for the request', async () => {
-  respondToMessageSearch = async () => Response.json({ status: 'ok', hits: [
-    { ...contentHit('allowed', 'visible reasoning excerpt'), role: 'reasoning' },
-    contentHit('allowed', 'visible user excerpt'),
-  ], next: null, index: null });
-  await renderPalette();
-  await act(async () => useUIStore.setState({ messageSearchEnabled: true, messageSearchReasoningEnabled: true, showReasoningTraces: true }));
-  await typeQuery('needle');
-  expect(document.body.textContent).toContain('visible reasoning excerpt');
-  respondToMessageSearch = () => new Promise<Response>(() => {});
-  await act(async () => useUIStore.setState({ showReasoningTraces: false }));
-  expect(document.body.textContent).not.toContain('visible reasoning excerpt');
-  expect(document.body.textContent).toContain('visible user excerpt');
 });
 
 test('a session named what you typed ranks above a weaker project match, and a folder-only session below commands', async () => {

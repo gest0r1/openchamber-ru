@@ -1,13 +1,14 @@
-import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { switchRuntimeEndpoint } from '@/lib/runtime-switch';
 
 // Per-test controllable behaviour plus manual call tracking (the project's
 // tsconfig does not load bun-test's mock matcher types, so existing tests track
 // calls via plain arrays rather than `toHaveBeenCalled*`).
 let resolveRootImpl: (directory: string) => string | Promise<string> = (directory) => directory;
-let statusImpl: (directory: string) => { current: string } = () => ({ current: 'HEAD' });
+let statusImpl: (directory: string) => { current?: string; isClean?: boolean } = () => ({ current: 'HEAD' });
 let checkoutsImpl: () => Array<{ path: string; branch: string }> = () => [];
 let defaultBranchesImpl: () => Record<string, string> | undefined = () => undefined;
+let submoduleWorkImpl: (directory: string) => { uncommitted: string[]; unpushed: string[] } = () => ({ uncommitted: [], unpushed: [] });
 
 const resolveRootCalls: string[] = [];
 const statusCalls: string[] = [];
@@ -24,8 +25,21 @@ mock.module('@/lib/gitApi', () => ({
   getGitBranches: () => Promise.resolve({ defaultBranches: defaultBranchesImpl() }),
   git: { worktree: { list: () => Promise.resolve(checkoutsImpl()) } },
 }));
+const realFetch = globalThis.fetch;
+const fetchAnswering = (answer: (url: URL) => Response): typeof fetch => Object.assign(
+  async (input: Parameters<typeof fetch>[0]) => answer(new URL(input instanceof Request ? input.url : String(input), 'http://server.test')),
+  realFetch,
+);
+const answerSubmoduleWork = fetchAnswering((url) => {
+  if (url.pathname !== '/api/git/worktrees/submodule-work') throw new Error(`Unexpected request ${url.pathname}`);
+  try {
+    return Response.json(submoduleWorkImpl(url.searchParams.get('directory') ?? ''));
+  } catch {
+    return Response.json({ error: 'git failed' }, { status: 500 });
+  }
+});
 
-const { canDeleteWorktreeBranch, canDeleteWorktreeWithoutConfirm, getRootBranch, invalidateResolvedProjectRootCache } = await import('./worktreeStatus');
+const { canDeleteWorktreeBranch, canDeleteWorktreeWithoutConfirm, checkUncommittedChanges, getRootBranch, invalidateResolvedProjectRootCache } = await import('./worktreeStatus');
 
 describe('worktreeStatus.canDeleteWorktreeBranch', () => {
   const worktree = { path: '/repo-wt', branch: 'main' };
@@ -73,6 +87,50 @@ describe('worktreeStatus.canDeleteWorktreeWithoutConfirm', () => {
     expect(canDeleteWorktreeWithoutConfirm({ isDirty: false, ahead: 0, upstream: null })).toBe(false);
     expect(canDeleteWorktreeWithoutConfirm({ isDirty: false, upstream: 'origin/feature' })).toBe(false);
     expect(canDeleteWorktreeWithoutConfirm(undefined)).toBe(false);
+  });
+});
+
+describe('worktreeStatus.checkUncommittedChanges', () => {
+  beforeEach(() => {
+    statusImpl = () => ({ isClean: true });
+    submoduleWorkImpl = () => ({ uncommitted: [], unpushed: [] });
+    globalThis.fetch = answerSubmoduleWork;
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  test('reports work inside submodules that the worktree status reads as clean', async () => {
+    submoduleWorkImpl = () => ({ uncommitted: [], unpushed: ['vendor/lib'] });
+    expect(await checkUncommittedChanges(['/wt-a'])).toMatchObject({ outcome: 'clean', unpushedSubmodules: ['vendor/lib'] });
+    submoduleWorkImpl = () => ({ uncommitted: ['vendor/lib'], unpushed: [] });
+    expect(await checkUncommittedChanges(['/wt-a'])).toMatchObject({ outcome: 'dirty', unpushedSubmodules: [] });
+  });
+
+  test('reports a failed submodule read as failed, never as clean', async () => {
+    submoduleWorkImpl = () => { throw new Error('git failed'); };
+    expect((await checkUncommittedChanges(['/wt-a'])).outcome).toBe('failed');
+  });
+
+  test('reads a server without the submodule check as having nothing to report', async () => {
+    globalThis.fetch = fetchAnswering(() => new Response('Not found', { status: 404 }));
+    expect(await checkUncommittedChanges(['/wt-a'])).toMatchObject({ outcome: 'clean', unpushedSubmodules: [] });
+  });
+
+  test('reports a failed status read as failed, never as clean', async () => {
+    statusImpl = (directory) => {
+      if (directory === '/wt-b') throw new Error('connection dropped');
+      return { isClean: true };
+    };
+    const check = await checkUncommittedChanges(['/wt-a', '/wt-b']);
+    expect(check.outcome).toBe('failed');
+    expect(check.statusByPath.get('/wt-a')?.isDirty).toBe(false);
+  });
+
+  test('reports dirty when any worktree has uncommitted changes, clean otherwise', async () => {
+    statusImpl = (directory) => ({ isClean: directory !== '/wt-b' });
+    expect((await checkUncommittedChanges(['/wt-a', '/wt-b'])).outcome).toBe('dirty');
+    expect((await checkUncommittedChanges(['/wt-a'])).outcome).toBe('clean');
   });
 });
 

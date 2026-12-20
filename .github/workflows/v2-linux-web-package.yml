@@ -240,6 +240,8 @@ jobs:
           grep -Fxq 'package/bin/cli.js' "$package_list"
           grep -q '^package/dist/' "$package_list"
           grep -Fxq 'package/build/server/index.js' "$package_list"
+          grep -Fxq 'package/build/server/vendor/account-core/index.js' "$package_list"
+          grep -Fxq 'package/build/opencode-server/serve.mjs' "$package_list"
           grep -Fxq 'package/build/bin/cli.js' "$package_list"
           grep -Fxq 'package/build/bin/owner-approval.js' "$package_list"
           test_root="$RUNNER_TEMP/openchamber-global"

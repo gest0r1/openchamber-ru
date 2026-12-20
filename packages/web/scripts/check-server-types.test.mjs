@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from 'vitest';
-import { batchByCommandLength, findPairedDeclarations, findServerJavaScript, findServerTypeScript } from './check-server-types.mjs';
+import { JAVASCRIPT_ENTRIES, batchByCommandLength, findPairedDeclarations, findServerJavaScript, findServerTypeScript } from './check-server-types.mjs';
 
 const webRoot = fileURLToPath(new URL('../', import.meta.url));
 
@@ -78,10 +78,13 @@ test('strict checking rejects unsafe types, overrides and source extensions', ()
 
 test('server lint receives every file in batches that fit a Windows command line', () => {
   const files = Array.from({ length: 900 }, (_, index) => `server/lib/some-feature-folder/some-module-name-${index}.ts`);
-  const batches = batchByCommandLength(files);
+  const batches = batchByCommandLength(files, 20_000);
   expect(batches.flat()).toEqual(files);
   expect(batches.length).toBeGreaterThan(1);
   for (const batch of batches) expect(batch.join(' ').length).toBeLessThan(32_000);
+  if (process.platform !== 'win32') expect(batchByCommandLength(files)).toEqual([files]);
+  else expect(batchByCommandLength(files)).toEqual(batches);
+  expect(batchByCommandLength(['ї.ts', 'b.ts'], 10)).toEqual([['ї.ts'], ['b.ts']]);
 });
 
 test('server lint checks a root other than this package', () => {
@@ -117,4 +120,9 @@ test('a new JavaScript module under server or bin is refused; entries, tests and
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('the server build compiles every entry Node runs by file name', () => {
+  const { include } = JSON.parse(fs.readFileSync(path.join(webRoot, 'tsconfig.server.json'), 'utf8'));
+  expect(JAVASCRIPT_ENTRIES.filter((entry) => !include.includes(entry))).toEqual([]);
 });

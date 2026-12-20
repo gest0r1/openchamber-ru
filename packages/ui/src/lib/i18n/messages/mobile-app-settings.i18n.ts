@@ -120,4 +120,28 @@ export const mobileAppSettingsI18n = {
     'settings.mobileApp.keepScreenAwake.option.working': 'בזמן עבודה',
     'settings.mobileApp.keepScreenAwake.option.always': 'תמיד',
   },
+  it: {
+    'settings.layout.general.mobileApp.title': 'App mobile',
+    'settings.mobileApp.keepScreenAwake.label': 'Mantieni lo schermo attivo',
+    'settings.mobileApp.keepScreenAwake.info': '"Mentre lavora" mantiene lo schermo acceso mentre la sessione aperta o uno dei suoi subagent è in esecuzione. Vale solo su questo dispositivo.',
+    'settings.mobileApp.keepScreenAwake.option.off': 'Disattivato',
+    'settings.mobileApp.keepScreenAwake.option.working': 'Mentre lavora',
+    'settings.mobileApp.keepScreenAwake.option.always': 'Sempre',
+  },
+  gl: {
+    "settings.layout.general.mobileApp.title": "App móbil",
+    "settings.mobileApp.keepScreenAwake.label": "Manter a pantalla acesa",
+    "settings.mobileApp.keepScreenAwake.info": "Con \"Mentres traballa\", a pantalla segue acesa mentres se executa a sesión aberta ou un dos seus subaxentes. Só se aplica neste dispositivo.",
+    "settings.mobileApp.keepScreenAwake.option.off": "Desactivado",
+    "settings.mobileApp.keepScreenAwake.option.working": "Mentres traballa",
+    "settings.mobileApp.keepScreenAwake.option.always": "Sempre",
+  },
+  ru: {
+    'settings.layout.general.mobileApp.title': "Мобильное приложение",
+    'settings.mobileApp.keepScreenAwake.label': "Не выключать экран",
+    'settings.mobileApp.keepScreenAwake.info': "Режим «Во время работы» не выключает экран, пока активен открытый сеанс или один из его субагентов. Настройка действует только на этом устройстве.",
+    'settings.mobileApp.keepScreenAwake.option.off': "Выключено",
+    'settings.mobileApp.keepScreenAwake.option.working': "Во время работы",
+    'settings.mobileApp.keepScreenAwake.option.always': "Всегда",
+  },
 } as const;

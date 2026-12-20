@@ -4,6 +4,9 @@ import { Window } from 'happy-dom';
 import { Worker as NodeWorker } from 'node:worker_threads';
 import type { WorkerRequest, WorkerResponse } from '@pierre/diffs/worker';
 import type { GitStatus } from '@/lib/api/types';
+import { findMatchesInFileDiff, type DiffFindSide } from '@/lib/diff/diffFind';
+import type { DiffAnnotation, PierreDiffViewerHandle } from './pierreDiff/types';
+import { useDiffScrollToLine } from './pierreDiff/useDiffScrollToLine';
 
 const WorkerEventTarget = globalThis.EventTarget;
 const WorkerMessageEvent = globalThis.MessageEvent;
@@ -58,7 +61,7 @@ const installFixtureDom = () => {
     ShadowRoot: dom.ShadowRoot, Document: dom.Document, Worker: FixtureHighlightWorker,
     SVGElement: dom.SVGElement, DocumentFragment: dom.DocumentFragment, Text: dom.Text, Range: dom.Range,
     customElements: dom.customElements, CSSStyleSheet: dom.CSSStyleSheet,
-    Event: dom.Event, CustomEvent: dom.CustomEvent, KeyboardEvent: dom.KeyboardEvent, MouseEvent: dom.MouseEvent,
+    Event: dom.Event, CustomEvent: dom.CustomEvent, KeyboardEvent: dom.KeyboardEvent, MouseEvent: dom.MouseEvent, PointerEvent: dom.PointerEvent,
     MutationObserver: dom.MutationObserver, ResizeObserver: dom.ResizeObserver, IntersectionObserver: dom.IntersectionObserver,
     getComputedStyle: dom.getComputedStyle.bind(dom), requestAnimationFrame: dom.requestAnimationFrame.bind(dom),
     cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom), IS_REACT_ACT_ENVIRONMENT: true,
@@ -86,6 +89,72 @@ const installFixtureDom = () => {
   };
   return { dom, restore };
 };
+
+export async function exerciseFindCollapsedContext(side: DiffFindSide) {
+  const { dom, restore } = installFixtureDom();
+  const { createRoot } = await import('react-dom/client');
+  const { DEFAULT_THEMES, FileDiff, parseDiffFromFile, preloadHighlighter } = await import('@pierre/diffs');
+  const fileName = 'file.txt';
+  const common = Array.from({ length: 90 }, (_, index) => `context ${index + 1}\n`).join('');
+  const oldFile = { name: fileName, contents: 'removed\n'.repeat(80) + common };
+  const newFile = { name: fileName, contents: common };
+  const fileDiff = parseDiffFromFile(oldFile, newFile, { context: 3 });
+  const searchableDiff = parseDiffFromFile(oldFile, newFile, { context: 90 });
+  // Hold renderer updates so Find can retry before the expanded row reaches the DOM.
+  const instance = new FileDiff<DiffAnnotation>({
+    diffStyle: 'split', theme: DEFAULT_THEMES, themeType: 'light', disableErrorHandling: true,
+  }, undefined, () => {});
+  const diffContainerRef = React.createRef<HTMLDivElement>();
+  const handle = React.createRef<PierreDiffViewerHandle['scrollToLine']>();
+  function FindTarget() {
+    const scrollToLine = useDiffScrollToLine({
+      fileDiff, diffContainerRef, diffInstanceRef: React.useRef(instance),
+      pendingCodeScrollRef: React.useRef(null),
+      instanceVirtualizerRef: React.useRef(null), sharedVirtualizerRef: React.useRef(null),
+    });
+    React.useImperativeHandle(handle, () => scrollToLine, [scrollToLine]);
+    return <div ref={diffContainerRef} />;
+  }
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const aligned: Array<{ row: object; options: ScrollIntoViewOptions | boolean | undefined }> = [];
+  dom.HTMLElement.prototype.scrollIntoView = function (options) {
+    aligned.push({ row: this, options });
+  };
+  try {
+    await preloadHighlighter({ themes: Object.values(DEFAULT_THEMES), langs: ['text'] });
+    await act(async () => root.render(<FindTarget />));
+    const match = findMatchesInFileDiff(searchableDiff, fileName, 'context 50', { layout: 'side-by-side' })
+      .find((match) => match.side === side);
+    const containerWrapper = diffContainerRef.current;
+    const scrollToLine = handle.current;
+    if (!match || !containerWrapper || !scrollToLine) throw new Error('Missing Find target');
+    const render = () => instance.render({ fileDiff, containerWrapper });
+    const target = () => containerWrapper.querySelector('diffs-container')?.shadowRoot
+      ?.querySelector(`[data-${side}] [data-content] [data-line="${match.lineNumber}"]`);
+    const jump = () => scrollToLine({ ...match, align: 'center' });
+
+    render();
+    expect(containerWrapper.querySelector('diffs-container')?.shadowRoot?.querySelector('[data-content] [data-line]')).toBeTruthy();
+    expect(target()).toBeNull();
+    expect(jump()).toBe(false);
+    expect(target()).toBeNull();
+    expect(jump()).toBe(false);
+    expect(aligned).toHaveLength(0);
+
+    render();
+    expect(target()?.textContent).toBe('context 50');
+    expect(jump()).toBe(true);
+    expect(aligned).toHaveLength(1);
+    expect(aligned[0]?.row).toBe(target());
+    expect(aligned[0]?.options).toEqual({ block: 'center', inline: 'nearest' });
+  } finally {
+    instance.cleanUp();
+    await act(async () => root.unmount());
+    await restore();
+  }
+}
 
 export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' | 'cold-single', layout: 'inline' | 'side-by-side' = 'inline', wrapLines = false) {
   const { dom, restore } = installFixtureDom();
@@ -119,6 +188,7 @@ export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' |
   let openedPatch: string | null = null;
   let historical = false;
   let failReads = false;
+  let contentRevision = 0;
   let normalReads = 0;
   let mutations = 0;
   const makePatch = (full: boolean, version = currentVersion) => {
@@ -164,7 +234,7 @@ export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' |
     <MultiFileDiffEntry directory="/repo" file={file} layout={layout} wrapLines={wrapLines} isSelected={false}
       isExpanded isMounted onSelect={() => {}} onExpandedChange={() => {}} registerSectionRef={() => {}}
       showOpenInEditorAction onOpenInEditor={(_path, diff) => { openedPatch = diff?.patch ?? null; }}
-      hunkActionsEnabled={!historical} loadFullFiles={fullContext}
+      hunkActionsEnabled={!historical} loadFullFiles={fullContext} contentRevision={contentRevision}
       initialDiffData={historical ? { original: '', modified: '', patch: makePatch(false), contextMode: 'patch' } : null} />
   </RuntimeAPIContext.Provider></SyncProvider></I18nProvider>));
   const click = async (selector: string) => {
@@ -176,7 +246,9 @@ export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' |
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
       if (workerFailures.length > 0) throw workerFailures[0];
-      if (container.querySelectorAll('[data-hunk-actions]').length === count) {
+      const actions = container.querySelectorAll('[data-hunk-actions]');
+      const buttons = [...container.querySelectorAll<HTMLButtonElement>('[data-hunk-actions] button')];
+      if (actions.length === count && buttons.length === count * 2 && buttons.every((button) => !button.disabled)) {
         for (const [index, line] of remaining.entries()) {
           const target = container.querySelector<HTMLElement>(`[data-hunk-action-target="${index}"]`);
           const wrapper = target?.parentElement;
@@ -223,6 +295,8 @@ export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' |
       await waitForActions(changes.length);
       expect(container.querySelectorAll('[data-hunk-actions]')).toHaveLength(changes.length);
       expect(normalReads).toBe(2);
+      // The header mounts its file actions on first hover or focus.
+      await act(async () => document.querySelector<HTMLElement>('[role="button"][tabindex="0"]')?.focus());
       await click('button[aria-label="Open this file in editor at change"]');
       expect(openedPatch).toContain('+v2-changed1\n');
       await click('button[aria-label="Stage hunk 1"]');
@@ -232,6 +306,36 @@ export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' |
     await waitForActions(3);
     expect(container.querySelectorAll('[data-hunk-actions]')).toHaveLength(3);
     expect(normalReads).toBe(1);
+    // The pointer comes to rest on the second hunk while a refresh is reading the diff.
+    deferVersions = true;
+    contentRevision += 1;
+    await render();
+    // The read keeps the hunks of the last patch in place, and their actions wait for it.
+    const waiting = [...container.querySelectorAll<HTMLButtonElement>('[data-hunk-actions] button')];
+    expect(container.querySelectorAll('[data-hunk-actions]')).toHaveLength(3);
+    expect(waiting.length).toBeGreaterThan(0);
+    expect(waiting.every((button) => button.disabled)).toBe(true);
+    const line = [...container.querySelector('diffs-container')?.shadowRoot?.querySelectorAll('[data-content] [data-line]') ?? []]
+      .find((row) => row.textContent?.includes('changed25'));
+    if (!line) throw new Error('Missing the second hunk');
+    await act(async () => {
+      line.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, composed: true, pointerType: 'mouse' }));
+    });
+    deferVersions = false;
+    await act(async () => releaseCanonical?.());
+    await waitForActions(3);
+    const revealed = () => [...container.querySelectorAll<HTMLElement>('[data-hunk-actions]')]
+      .filter((actions) => !actions.firstElementChild?.classList.contains('opacity-0'))
+      .map((actions) => actions.dataset.hunkActions);
+    expect(revealed()).toEqual(['1']);
+    // It leaves straight out: the rebuilt diff never saw it enter a line.
+    await act(async () => {
+      container.querySelector('diffs-container')?.dispatchEvent(
+        new PointerEvent('pointerout', { bubbles: true, composed: true, pointerType: 'mouse' }),
+      );
+    });
+    expect(revealed()).toEqual([]);
+    normalReads = 1;
     fullContext = true;
     await render();
     await waitForActions(3);
@@ -355,6 +459,18 @@ export async function exerciseTrailingContextExpansion(layout: 'inline' | 'side-
     changedIndex = lineCount - 3;
     await render('end');
     await waitFor('the partial diff at the end', () => shadowText().includes(`changed${changedIndex}`));
+    expect(container.querySelector('[data-oc-trailing-expand]')).toBeNull();
+
+    // Single hunk starting at line 1 (e.g. top-of-file import edit on a moved file):
+    // must stay partial so the trailing expand row appears and loads the full tail.
+    changedIndex = 3;
+    await render('top');
+    await waitFor('the partial diff at the top', () => shadowText().includes('changed3'));
+    await waitFor('the trailing row at the top', () => container.querySelector('[data-oc-trailing-expand]') !== null);
+    await act(async () => container.querySelector<HTMLElement>('[data-oc-trailing-expand]')?.click());
+    await waitFor('the expanded tail from the top', () => shadowText().includes('line26'));
+    expect(fullReads).toBe(2);
+    expect(shadowText()).toContain('123 unmodified lines');
     expect(container.querySelector('[data-oc-trailing-expand]')).toBeNull();
   } finally {
     await act(async () => root.unmount());

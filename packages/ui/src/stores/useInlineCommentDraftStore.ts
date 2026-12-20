@@ -2,10 +2,10 @@ import type { SourceControlProvider } from '@/lib/source-control/types';
 import { create } from 'zustand';
 import { z } from 'zod';
 import { sourceControlProviderIdSchema } from '@/lib/source-control/providers/descriptor';
-import { devtools, persist } from 'zustand/middleware';
+import { devtools, persist, type PersistStorage } from 'zustand/middleware';
 import { getRuntimeKey } from '@/lib/runtime-switch';
 import { normalizePath } from '@/lib/pathNormalization';
-import { createDeferredSafeJSONStorage } from './utils/safeStorage';
+import { createDeferredSafeJSONStorage, flushDeferredStorage, getSafeStorage } from './utils/safeStorage';
 import { chatQuoteAnchorSchema, type ChatQuoteAnchor } from '@/lib/chatQuoteAnchor';
 import { diffCommentOriginSchema, type DiffCommentOrigin } from '@/lib/diffCommentOrigin';
 
@@ -16,11 +16,16 @@ export type InlineCommentDraftTarget = {
   sessionKey: string;
 };
 
+type InlineCommentDraftOwner = InlineCommentDraftTarget & { runtimeKey: string };
+
+type NewInlineCommentDraft = Omit<InlineCommentDraft, 'id' | 'createdAt' | 'sessionKey'> & { id?: string };
+
 export interface InlineCommentDraft {
   id: string;
   sessionKey: string;
   source: InlineCommentSource;
   fileLabel: string;
+  diffFileKey?: string;
   startLine: number;
   endLine: number;
   side?: 'original' | 'modified';
@@ -41,18 +46,22 @@ export interface InlineCommentDraft {
 
 export const EMPTY_INLINE_COMMENT_DRAFTS: InlineCommentDraft[] = [];
 
+export const createInlineCommentDraftId = (): string => `icd-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+
 interface InlineCommentDraftState {
   drafts: Record<string, InlineCommentDraft[]>;
 }
 
 interface InlineCommentDraftActions {
-  addDraft: (target: InlineCommentDraftTarget, draft: Omit<InlineCommentDraft, 'id' | 'createdAt' | 'sessionKey'> & { id?: string }, options?: { written?: boolean }) => string | null;
+  addDraft: (target: InlineCommentDraftTarget | InlineCommentDraftOwner, draft: NewInlineCommentDraft, options?: { written?: boolean }) => string | null;
+  restoreWrittenDraft: (owner: InlineCommentDraftOwner, draft: NewInlineCommentDraft) => string | null;
   updateDraft: (target: InlineCommentDraftTarget, draftId: string, updates: Partial<Omit<InlineCommentDraft, 'id' | 'createdAt' | 'sessionKey'>>) => boolean;
+  migrateCommitDraftLabels: (target: InlineCommentDraftOwner, hash: string, legacyPaths: ReadonlyMap<string, string>) => void;
   removeDraft: (target: InlineCommentDraftTarget, draftId: string) => void;
   clearDrafts: (target: InlineCommentDraftTarget) => void;
   getDrafts: (target: InlineCommentDraftTarget) => InlineCommentDraft[];
   consumeDrafts: (target: InlineCommentDraftTarget) => InlineCommentDraft[];
-  restoreDrafts: (target: InlineCommentDraftTarget, drafts: InlineCommentDraft[]) => void;
+  restoreDrafts: (target: InlineCommentDraftTarget | InlineCommentDraftOwner, drafts: InlineCommentDraft[]) => void;
   getDraftCount: (target: InlineCommentDraftTarget) => number;
   hasDrafts: (target: InlineCommentDraftTarget) => boolean;
   clearSessionDrafts: (runtimeKey: string, directory: string, sessionId: string) => void;
@@ -80,6 +89,15 @@ export const getInlineCommentDraftKey = (runtimeKey: string, directory: string, 
 
 const getCurrentKey = (target: InlineCommentDraftTarget): string | null =>
   getInlineCommentDraftKey(getRuntimeKey(), target.directory, target.sessionKey);
+
+const getOwnerKey = (target: InlineCommentDraftTarget | InlineCommentDraftOwner): string | null =>
+  'runtimeKey' in target ? getInlineCommentDraftKey(target.runtimeKey, target.directory, target.sessionKey) : getCurrentKey(target);
+
+export const diffDraftFileKey = (directory: string, path: string, readable = true) =>
+  JSON.stringify([directory, readable, path]);
+
+export const isUnresolvedDiffDraft = (draft: Pick<InlineCommentDraft, 'source' | 'fileLabel' | 'diffFileKey'>) =>
+  draft.source === 'diff' && draft.diffFileKey === undefined && draft.fileLabel.includes('\\');
 
 const serializedEntryBytes = (key: string, value: unknown): number =>
   encoder.encode(`${JSON.stringify(key)}:${JSON.stringify(value)}`).byteLength;
@@ -138,6 +156,7 @@ const persistedDraftSchema = z.object({
   sessionKey: z.string(),
   source: z.enum(['diff', 'plan', 'file', 'preview-annotation', 'terminal', 'pr-comment', 'pr-check', 'chat-quote', 'file-quote']),
   fileLabel: z.string(),
+  diffFileKey: z.string().optional(),
   startLine: z.number(),
   endLine: z.number(),
   side: z.enum(['original', 'modified']).optional(),
@@ -193,19 +212,72 @@ const removeDraftKey = (state: InlineCommentDraftState, key: string): InlineComm
   return { drafts };
 };
 
+const STORAGE_KEY = 'openchamber-inline-comment-drafts';
+
+const persistedValueSchema = z.object({ state: z.unknown(), version: z.number().optional() });
+
+const readPersistedDrafts = (raw: string | null): Record<string, InlineCommentDraft[]> | null => {
+  if (raw === null) return {};
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const value = persistedValueSchema.safeParse(json);
+  if (!value.success) return null;
+  const envelope = persistedDraftEnvelopeSchema.safeParse(value.data.state);
+  if (!envelope.success) return null;
+  return migratePersistedDrafts(envelope, value.data.version ?? 0).drafts;
+};
+
+const persistedBucketSchema = z.array(persistedDraftSchema);
+
+const sameAsStored = (own: InlineCommentDraft[], stored: InlineCommentDraft[]): boolean => {
+  const parsed = persistedBucketSchema.safeParse(own);
+  return parsed.success && JSON.stringify(parsed.data) === JSON.stringify(stored);
+};
+
+const adoptDrafts = (
+  current: Record<string, InlineCommentDraft[]>,
+  incoming: Record<string, InlineCommentDraft[]>,
+): Record<string, InlineCommentDraft[]> | null => {
+  let changed = Object.keys(current).some((key) => !(key in incoming));
+  const drafts: Record<string, InlineCommentDraft[]> = {};
+  for (const [key, bucket] of Object.entries(incoming)) {
+    const own = current[key];
+    if (own && sameAsStored(own, bucket)) {
+      drafts[key] = own;
+    } else {
+      drafts[key] = bucket;
+      changed = true;
+    }
+  }
+  return changed ? drafts : null;
+};
+
+const deferredDraftStorage = createDeferredSafeJSONStorage<InlineCommentDraftState>();
+let storedDrafts: Record<string, InlineCommentDraft[]> | undefined;
+const draftStorage: PersistStorage<InlineCommentDraftState> | undefined = deferredDraftStorage && {
+  ...deferredDraftStorage,
+  setItem: (name, value) => {
+    if (value.state.drafts === storedDrafts) return;
+    storedDrafts = value.state.drafts;
+    return deferredDraftStorage.setItem(name, value);
+  },
+};
+
 export const useInlineCommentDraftStore = create<InlineCommentDraftStore>()(
   devtools(
     persist(
       (set, get) => ({
         drafts: {},
         addDraft: (target, draft, options) => {
-          const key = getCurrentKey(target);
+          const key = getOwnerKey(target);
           if (!key || (draft.source === 'terminal' && !draft.code.trim())) return null;
           const requestedId = draft.id?.trim();
           const idIsTaken = Boolean(requestedId) && (get().drafts[key] ?? []).some((item) => item.id === requestedId);
-          const id = requestedId && !idIsTaken
-            ? requestedId
-            : `icd-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+          const id = requestedId && !idIsTaken ? requestedId : createInlineCommentDraftId();
           const nextDraft: InlineCommentDraft = { ...draft, sessionKey: target.sessionKey, id, createdAt: Date.now() };
           let storedId: string | null = null;
           set((state) => {
@@ -230,6 +302,7 @@ export const useInlineCommentDraftStore = create<InlineCommentDraftStore>()(
           });
           return storedId;
         },
+        restoreWrittenDraft: (owner, draft) => get().addDraft(owner, draft, { written: true }),
         updateDraft: (target, draftId, updates) => {
           const key = getCurrentKey(target);
           if (!key) return false;
@@ -247,6 +320,32 @@ export const useInlineCommentDraftStore = create<InlineCommentDraftStore>()(
             return bounded;
           });
           return accepted;
+        },
+        migrateCommitDraftLabels: (target, hash, legacyPaths) => {
+          const key = getOwnerKey(target);
+          if (!key || target.runtimeKey !== getRuntimeKey() || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(hash) || !legacyPaths.size) return;
+          set((state) => {
+            const current = state.drafts[key] ?? [];
+            const matchesCommit = (draft: InlineCommentDraft): draft is InlineCommentDraft & { origin: Extract<DiffCommentOrigin, { kind: 'commit' }> } => draft.source === 'diff'
+              && draft.origin?.kind === 'commit' && draft.origin.hash === hash
+              && (draft.origin.directory === undefined || draft.origin.directory === target.directory);
+            const occupied = new Set(current.filter(matchesCommit).map((draft) => draft.fileLabel));
+            let changed = false;
+            const migrated = current.map((draft) => {
+              if (!matchesCommit(draft) || draft.diffFileKey !== undefined) return draft;
+              const path = legacyPaths.get(draft.fileLabel);
+              if (!path || occupied.has(path)) return draft;
+              changed = true;
+              return {
+                ...draft,
+                fileLabel: path,
+                diffFileKey: diffDraftFileKey(target.directory, path),
+                origin: { ...draft.origin, directory: target.directory },
+              };
+            });
+            if (!changed) return state;
+            return boundState(state, { ...state.drafts, [key]: migrated }, key) ?? state;
+          });
         },
         removeDraft: (target, draftId) => {
           const key = getCurrentKey(target);
@@ -277,7 +376,7 @@ export const useInlineCommentDraftStore = create<InlineCommentDraftStore>()(
           return drafts;
         },
         restoreDrafts: (target, draftsToRestore) => {
-          const key = getCurrentKey(target);
+          const key = getOwnerKey(target);
           if (!key || draftsToRestore.length === 0) return;
           set((state) => {
             const current = state.drafts[key] ?? [];
@@ -300,8 +399,8 @@ export const useInlineCommentDraftStore = create<InlineCommentDraftStore>()(
         },
       }),
       {
-        name: 'openchamber-inline-comment-drafts',
-        storage: createDeferredSafeJSONStorage(),
+        name: STORAGE_KEY,
+        storage: draftStorage,
         version: 3,
         partialize: (state) => ({ drafts: state.drafts }),
         migrate: (persisted, version) => migratePersistedDrafts(persistedDraftEnvelopeSchema.safeParse(persisted), version),
@@ -310,3 +409,20 @@ export const useInlineCommentDraftStore = create<InlineCommentDraftStore>()(
     { name: 'inline-comment-draft-store' },
   ),
 );
+
+storedDrafts = useInlineCommentDraftStore.getState().drafts;
+
+const adoptDraftsOfOtherWindow = (event: StorageEvent): void => {
+  if (event.key !== STORAGE_KEY) return;
+  flushDeferredStorage();
+  const raw = getSafeStorage().getItem(STORAGE_KEY);
+  if (raw === null && event.newValue !== null) return;
+  const incoming = readPersistedDrafts(raw);
+  if (!incoming) return;
+  const drafts = adoptDrafts(useInlineCommentDraftStore.getState().drafts, incoming);
+  if (!drafts) return;
+  storedDrafts = drafts;
+  useInlineCommentDraftStore.setState({ drafts });
+};
+
+globalThis.window?.addEventListener('storage', adoptDraftsOfOtherWindow);

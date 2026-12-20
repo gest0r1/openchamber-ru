@@ -113,13 +113,13 @@ const MovedBody: React.FC<{ data: unknown; call: OpenChamberCallInput }> = ({ da
     const { t } = useI18n();
     const parsed = movedSchema.safeParse(data);
     if (!parsed.success) return null;
-    const { worktree, directory } = parsed.data;
-    const carried = call.carry ?? [];
+    const { worktree, directory, stashNotDropped } = parsed.data;
     return (
         <>
             {worktree?.branch ? <Field label={t('chat.toolPart.openchamber.field.branch')}>{worktree.branch}</Field> : null}
             {worktree?.path ?? directory ? <Field label={t('chat.toolPart.openchamber.field.folder')}>{worktree?.path ?? directory}</Field> : null}
-            {carried.length > 0 ? <Field label={t('chat.toolPart.openchamber.field.carried')}>{carried.join(', ')}</Field> : null}
+            {call.carry?.length ? <Field label={t('chat.toolPart.openchamber.field.carried')}>{call.carry.join(', ')}</Field> : null}
+            <Warning text={stashNotDropped} />
             <Actions />
         </>
     );
@@ -394,7 +394,7 @@ const KnowledgeListedBody: React.FC<{ data: unknown; call: OpenChamberCallInput;
     const ownProject = isOwnProject(call, directory);
     const open = () => {
         const store = useUIStore.getState();
-        store.setProjectContextTab(todos.length > 0 ? 'todos' : plans.length > 0 ? 'plans' : 'notes');
+        store.setProjectContextTab(call.kind === 'note' ? 'notes' : call.kind === 'plan' ? 'plans' : call.kind === 'todo' || todos.length > 0 ? 'todos' : plans.length > 0 ? 'plans' : 'notes');
         store.openContextPanelTab(directory, { mode: 'notes' });
     };
     const empty = todos.length + notes.length + plans.length === 0;
@@ -717,7 +717,7 @@ const useOpenWorkflowRun = (isMobile: boolean, sessionId: string, runId: string 
     const panels = usePanelsAvailable(isMobile);
     const directory = useWorkflowRun(sessionId, runId ?? '')?.directory;
     return panels && directory && runId
-        ? { label: t('chat.toolPart.openchamber.open.workflow'), icon: 'flow-chart', onOpen: () => openWorkflowRunInPanel(directory, sessionId, runId) }
+        ? { label: t('chat.toolPart.openchamber.open.workflow'), icon: 'flow-chart', onOpen: () => void openWorkflowRunInPanel(directory, sessionId, runId) }
         : null;
 };
 

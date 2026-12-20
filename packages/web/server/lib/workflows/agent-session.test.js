@@ -2,11 +2,13 @@ import { OpenCode } from '@opencode/client';
 import { describe, expect, it } from 'vitest';
 
 import { WorkflowAgentStopped, createWorkflowAgentSessions } from './agent-session.js';
+import { createSessionDirectoryCanonicalizer } from '../opencode/directory-canonicalization.js';
 
 /** Creates an agent's session and stops before its prompt, to read the request. */
-const createSessionRequest = async ({ parent, allowTools, model }) => {
+const createSessionRequest = async ({ parent, allowTools, model, getSessionDirectoryCanonicalizer, runId, approvedRound }) => {
   const created = [];
   const sessions = createWorkflowAgentSessions({
+    getSessionDirectoryCanonicalizer,
     buildOpenCodeUrl: (path) => `http://127.0.0.1:4096${path}`,
     getOpenCodeAuthHeaders: () => ({}),
     globalEventHub: { subscribeEvent: () => () => {} },
@@ -24,6 +26,8 @@ const createSessionRequest = async ({ parent, allowTools, model }) => {
   await expect(sessions.start({
     directory: '/repo',
     parentSessionId: 'ses_parent',
+    runId,
+    approvedRound,
     title: 'agent',
     model,
     allowTools,
@@ -35,6 +39,12 @@ const createSessionRequest = async ({ parent, allowTools, model }) => {
 };
 
 describe('workflow agent sessions', () => {
+  it('pins the approved round to its original directory and disables model failover', async () => {
+    const request = await createSessionRequest({ parent: { id: 'ses_parent', location: { directory: '/moved' } },
+      approvedRound: true, runId: 'wf_round', model: 'fixture/reviewer' });
+    expect(request.location.directory).toBe('/repo');
+    expect(request.metadata.openchamber.roundId).toBe('wf_round');
+  });
   it.each([false, true])('awaits the child-id checkpoint before prompting, rejection=%s', async (rejectCheckpoint) => {
     let release;
     let seen;
@@ -71,6 +81,14 @@ describe('workflow agent sessions', () => {
     sessions.stop();
   });
 
+  it('keeps the pool checkout when its owner moves to a different worktree', async () => {
+    const request = await createSessionRequest({
+      parent: { id: 'ses_parent', location: { directory: '/repo/worktree' } }, runId: 'pool_one',
+    });
+    expect(request.location.directory).toBe('/repo');
+    expect(request.metadata.openchamber.poolId).toBe('pool_one');
+  });
+
   it('links the agent to its parent by metadata, without an OpenCode parentID that would wake the parent', async () => {
     const request = await createSessionRequest({
       parent: { id: 'ses_parent', location: { directory: '/repo/worktree' } },
@@ -82,6 +100,56 @@ describe('workflow agent sessions', () => {
       metadata: { openchamber: { kind: 'workflow-agent', parentID: 'ses_parent' } },
       location: { directory: '/repo/worktree' },
     });
+  });
+
+  it.each([
+    [true, '/data/repo/worktree'],
+    [false, '/repo/worktree'],
+  ])('resolves the parent directory only while OpenCode shares this filesystem (shared=%s)', async (shared, expected) => {
+    const getSessionDirectoryCanonicalizer = createSessionDirectoryCanonicalizer({
+      sharesFilesystem: () => shared,
+      realpath: async (value) => (value === '/repo/worktree' ? '/data/repo/worktree' : value),
+    });
+    const request = await createSessionRequest({
+      parent: { id: 'ses_parent', location: { directory: '/repo/worktree' } },
+      allowTools: [],
+      getSessionDirectoryCanonicalizer,
+    });
+    expect(request.location).toEqual({ directory: expected });
+  });
+
+  it('makes a session for a run in the folder it is asked for, not in the folder OpenCode was started in', async () => {
+    const created = [];
+    const sessions = createWorkflowAgentSessions({
+      buildOpenCodeUrl: (path) => `http://127.0.0.1:4096${path}`,
+      getOpenCodeAuthHeaders: () => ({}),
+      globalEventHub: { subscribeEvent: () => () => {} },
+      createClient: () => ({ session: { create: async (request) => { created.push(request); return { id: 'ses_home' }; } } }),
+    });
+    expect(await sessions.createSession({ directory: '/repo', title: 'nightly' })).toBe('ses_home');
+    expect(created).toEqual([{ title: 'nightly', location: { directory: '/repo' } }]);
+  });
+
+  it('starts an agent of a run without a session as a plain session with the folder defaults, the call model winning', async () => {
+    const created = [];
+    const sessions = createWorkflowAgentSessions({
+      buildOpenCodeUrl: (path) => `http://127.0.0.1:4096${path}`,
+      getOpenCodeAuthHeaders: () => ({}),
+      globalEventHub: { subscribeEvent: () => () => {} },
+      createClient: () => ({ session: { create: async (request) => { created.push(request); return { id: `ses_${created.length}` }; } } }),
+    });
+    const defaults = { model: { providerID: 'zai', id: 'glm' }, agent: 'build' };
+    for (const model of [undefined, 'openai/gpt-6-luna']) {
+      const controller = new AbortController();
+      await expect(sessions.start({
+        directory: '/repo', parentSessionId: null, runId: 'wf_run1', defaults, title: 'agent', model, allowTools: [], text: 'work',
+        signal: controller.signal, onSession: () => controller.abort(),
+      })).rejects.toBeInstanceOf(WorkflowAgentStopped);
+    }
+    expect(created).toEqual([
+      { title: 'agent', metadata: { openchamber: { kind: 'workflow-agent', parentID: 'wf_run1', parentKind: 'run' } }, location: { directory: '/repo' }, agent: 'build', model: { providerID: 'zai', id: 'glm' } },
+      { title: 'agent', metadata: { openchamber: { kind: 'workflow-agent', parentID: 'wf_run1', parentKind: 'run' } }, location: { directory: '/repo' }, agent: 'build', model: { providerID: 'openai', id: 'gpt-6-luna' } },
+    ]);
   });
 
   it("runs on the parent's model when the call names none", async () => {
@@ -221,6 +289,45 @@ describe('workflow agent sessions', () => {
     expect(calls[4]).toEqual(['switchModel', 'ses_branch', { providerID: 'openai', id: 'gpt-6-luna' }]);
     expect(calls[5]).toEqual(['prompt']);
     sessions.stop();
+  });
+
+  it.each([false, true])('names the directory on the machine before prompting a remote workflow agent, fork=%s', async (fork) => {
+    const calls = [];
+    const created = { id: 'ses_agent', location: { directory: '/srv/worktrees/task' } };
+    const sessions = createWorkflowAgentSessions({
+      buildOpenCodeUrl: (path) => `http://localhost${path}`,
+      getOpenCodeAuthHeaders: () => ({}),
+      globalEventHub: { subscribeEvent: () => () => {} },
+      fetchImpl: async (_url, init) => {
+        calls.push(['note', JSON.parse(init.body).text]);
+        return new Response('{}');
+      },
+      createClient: () => ({
+        session: {
+          get: async () => ({ id: 'ses_source' }),
+          create: async () => created,
+          fork: async () => created,
+          update: async () => undefined,
+          prompt: async ({ text }) => { calls.push(['prompt', text]); throw new Error('prompt reached'); },
+        },
+        message: { list: async () => ({ data: [] }) },
+      }),
+    });
+    try {
+      await expect(sessions.start({
+        directory: '/srv/app', runId: 'wf_test0001', parentSessionId: null,
+        remoteOwner: { hub: 'hub-server-id', hubLabel: 'Laptop' },
+        forkFromSessionId: fork ? 'ses_source' : undefined,
+        title: 'Agent', text: 'Read /nodes/studio/srv/app/README.md',
+        signal: new AbortController().signal, onSession: () => {},
+      })).rejects.toThrow('prompt reached');
+      expect(calls).toEqual([
+        ['note', expect.stringContaining('Your working directory on this computer is "/srv/worktrees/task"')],
+        ['prompt', 'Read /nodes/studio/srv/app/README.md'],
+      ]);
+    } finally {
+      sessions.stop();
+    }
   });
 
   it('re-allows the answer tool on a fork asked for a schema', async () => {

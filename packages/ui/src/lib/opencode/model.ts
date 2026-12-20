@@ -13,6 +13,8 @@ import type {
   IntegrationKeyMethod as IntegrationKeyMethodWire,
   IntegrationOAuthMethod as IntegrationOAuthMethodWire,
   JsonValue,
+  McpAppCallResult as McpAppCallResultWire,
+  McpResourceContent,
   McpServer,
   ModelInfo,
   ModelRef,
@@ -44,6 +46,8 @@ export type FormWhen = FormWhenWire
 export type PermissionEffect = PermissionEffectWire
 export type Model = ModelInfo
 export type McpServerStatus = McpServer
+export type McpAppResource = McpResourceContent
+export type McpAppCallResult = McpAppCallResultWire
 export type Vcs = { branch?: string; defaultBranch?: string }
 
 export type Project = {
@@ -134,7 +138,12 @@ export type UserMessage = MessageBase & {
   role: "user"
   time: { created: number }
   skills?: Array<{ id: string; name: string }>
+  pending?: true
+  steer?: true
 }
+
+export const isWaitingSteer = (message: Message): boolean =>
+  message.role === "user" && message.pending === true && message.steer === true
 
 export type AssistantFinish = "stop" | "length" | "tool-calls" | "content-filter" | "error" | "unknown"
 
@@ -273,6 +282,7 @@ export type FilePart = PartBase & {
   mime: string
   filename?: string
   url: string
+  inlineImage?: Blob
 }
 
 type AgentPart = PartBase & {

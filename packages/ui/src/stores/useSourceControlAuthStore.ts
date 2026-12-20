@@ -4,15 +4,23 @@ import type { SourceControlAPI, SourceControlAuthStatus, SourceControlIdentity, 
 import { getRuntimeKey } from '@/lib/runtime-switch';
 import { accountUsableByIdentity } from '@/lib/source-control/identity';
 import { useSourceControlProviderRegistry } from '@/lib/source-control/providers/registry';
+import { nodeIdOfLocation } from '@/lib/locations/location';
 
-export const getSourceControlAuthKey = (identity: { provider: string; instance: string }): string =>
-  JSON.stringify([getRuntimeKey(), identity.provider, identity.instance]);
+type ScopedIdentity = SourceControlIdentity & { directory?: string };
+
+export const getSourceControlAuthKey = (identity: { provider: string; instance: string; directory?: string }): string => {
+  const node = nodeIdOfLocation(identity.directory);
+  return JSON.stringify(node ? [getRuntimeKey(), identity.provider, identity.instance, node] : [getRuntimeKey(), identity.provider, identity.instance]);
+};
 
 type SourceControlAuthEntry = {
   status: SourceControlAuthStatus | null;
   isLoading: boolean;
   hasChecked: boolean;
 };
+
+export const hasConnectedSourceControlAccount = (entries: Record<string, SourceControlAuthEntry>, directory?: string) =>
+  Object.entries(entries).some(([key, { status }]) => status?.connected && key === getSourceControlAuthKey({ ...status, directory }));
 
 type SourceControlReadContextAuthState = {
   authChecked: boolean;
@@ -44,13 +52,14 @@ type SourceControlAuthStore = {
   setStatus: (identity: SourceControlIdentity, status: SourceControlAuthStatus | null) => void;
   refreshStatus: (
     sourceControl: Pick<SourceControlAPI, 'authStatus'>,
-    identity: SourceControlIdentity,
-    options?: { force?: boolean },
+    identity: ScopedIdentity,
+    options?: { force?: boolean; recheckAfterPending?: boolean },
   ) => Promise<SourceControlAuthStatus | null>;
   resetForRuntimeSwitch: () => void;
 };
 
 const inFlight = new Map<string, Promise<SourceControlAuthStatus | null>>();
+const queuedRechecks = new WeakSet<Promise<SourceControlAuthStatus | null>>();
 const inFlightTokens = new Map<string, symbol>();
 const inFlightForced = new Set<string>();
 const versions = new Map<string, number>();
@@ -126,7 +135,7 @@ export const useSourceControlAuthStore = create<SourceControlAuthStore>((set, ge
     const targets: SourceControlIdentity[] = [];
     for (const entry of identities) {
       if (!entry) continue;
-      const identity = { provider: entry.provider, instance: entry.instance };
+      const identity = entry;
       const key = getSourceControlAuthKey(identity);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -151,6 +160,21 @@ export const useSourceControlAuthStore = create<SourceControlAuthStore>((set, ge
     const key = getSourceControlAuthKey(identity);
     const current = get().entries[key];
     const pending = inFlight.get(key);
+    if (pending && options?.recheckAfterPending) {
+      if (!queuedRechecks.has(pending)) {
+        queuedRechecks.add(pending);
+        const requestGeneration = generation;
+        const requestVersion = versions.get(key);
+        void pending.then((status) => {
+          if (status?.status !== 'disconnected' || requestGeneration !== generation
+            || requestVersion !== versions.get(key) || key !== getSourceControlAuthKey(identity)) return;
+          if (!get().identities.some((registered) => getSourceControlAuthKey(registered) === key)
+            || !useSourceControlProviderRegistry.getState().byId.get(identity.provider)?.auth.login) return;
+          void get().refreshStatus(sourceControl, identity, { force: true });
+        });
+      }
+      return pending;
+    }
     if (pending && (!options?.force || inFlightForced.has(key))) return pending;
     if (!pending && current?.hasChecked && current.status?.status !== 'unreachable' && !options?.force) return current.status;
 
@@ -163,7 +187,9 @@ export const useSourceControlAuthStore = create<SourceControlAuthStore>((set, ge
     const superseded = () => inFlight.get(key) ?? (requestGeneration === generation ? get().entries[key]?.status ?? null : null);
     const request = (async () => {
       try {
-        const status = await sourceControl.authStatus(identity);
+        const status = nodeIdOfLocation(identity.directory)
+          ? await sourceControl.authStatus(identity, identity.directory)
+          : await sourceControl.authStatus(identity);
         if (!isCurrent()) return superseded();
         set((state) => ({
           entries: {

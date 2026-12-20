@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 
 import { extensionsSettingsI18n } from './extensions.settings.i18n';
 
-const locales = ['en', 'de', 'fr', 'nl', 'es', 'ja', 'pt-BR', 'uk', 'ko', 'pl', 'zh-CN', 'zh-TW', 'tr', 'ru'] as const;
+const locales = ['en', 'de', 'fr', 'nl', 'es', 'ja', 'pt-BR', 'uk', 'ko', 'pl', 'zh-CN', 'zh-TW', 'tr', 'it', 'gl', 'ru'] as const;
 
 const requiredKeys = [
   'settings.extensions.builtIn.info',
@@ -92,10 +92,13 @@ const requiredKeys = [
   'settings.extensions.capability.filesystem.detail',
   'settings.extensions.capability.origins',
   'settings.extensions.capability.origins.detail',
+  'settings.extensions.capability.urlSchemes',
+  'settings.extensions.capability.urlSchemes.detail',
   'settings.extensions.capability.conversation',
   'settings.extensions.capability.conversation.detail',
   'settings.extensions.toast.approved',
   'settings.extensions.toast.approveFailed',
+  'settings.extensions.toast.approvalStale',
   'settings.extensions.service.warning',
   'settings.extensions.service.socket.path',
   'settings.extensions.service.socket.path.aria',

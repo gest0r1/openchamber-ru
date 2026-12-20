@@ -1,4 +1,7 @@
 import { OPENCODE_CONFIG_DIR } from './opencodeConfigPaths';
+import { defaultSkillDeletionDirectory, selectedSkillDirectory } from '../../web/server/lib/opencode/skill-deletion.js';
+import { readSkillInstallationId } from '../../web/server/lib/skills-catalog/installed-skill-files.js';
+import { assertSkillSupportingFilePath, deleteSkillSupportingFile, writeSkillSupportingFile } from './skill-supporting-files';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -39,6 +42,7 @@ import {
   isLegacyCommandFrontmatter,
   toMcpEntity,
   readStoredProviderEntry,
+  toProviderEntity,
   toPluginEntity,
   fromPluginEntity,
   readPluginList,
@@ -1152,7 +1156,7 @@ const buildConfigFileContent = (
   return JSON.stringify(desired, null, 2);
 };
 
-const writeConfig = (config: Record<string, unknown>, filePath: string = CONFIG_FILE) => {
+export const writeConfig = (config: Record<string, unknown>, filePath: string = CONFIG_FILE) => {
   let existingRaw = '';
   let existingParse: ConfigParseResult | null = null;
   if (fs.existsSync(filePath)) {
@@ -1782,7 +1786,7 @@ type McpSource = {
   required: boolean;
 };
 
-const readMcpSources = (layers: ReturnType<typeof readConfigLayers>, workingDirectory?: string): McpSource[] => {
+export const readConfigSources = (layers: ReturnType<typeof readConfigLayers>, workingDirectory?: string): McpSource[] => {
   const { userPath, userOverridePath, customPath } = layers.paths;
   const required = (filePath: string, config: Record<string, unknown>): McpSource => ({
     path: filePath,
@@ -1845,7 +1849,7 @@ const validateMcpName = (name: string): void => {
 
 export const listMcpConfigs = (workingDirectory?: string): McpConfigEntry[] => {
   const layers = readConfigLayers(workingDirectory);
-  const sources = readMcpSources(layers, workingDirectory);
+  const sources = readConfigSources(layers, workingDirectory);
   const names = Array.from(readLayeredMcpEntries(sources.map((source) => source.config)).keys());
   if (names.length === 0) throwIfLayerError(layers, layers.paths.userOverridePath);
   return names.flatMap((name) => {
@@ -1856,7 +1860,7 @@ export const listMcpConfigs = (workingDirectory?: string): McpConfigEntry[] => {
 
 export const getMcpConfig = (name: string, workingDirectory?: string): McpConfigEntry | null => {
   const layers = readConfigLayers(workingDirectory);
-  const source = findMcpSource(readMcpSources(layers, workingDirectory), name);
+  const source = findMcpSource(readConfigSources(layers, workingDirectory), name);
   if (!source) {
     throwIfLayerError(layers, layers.paths.userOverridePath);
     return null;
@@ -1873,7 +1877,7 @@ export const createMcpConfig = (
   validateMcpName(name);
 
   const layers = readConfigLayers(workingDirectory);
-  if (findMcpSource(readMcpSources(layers, workingDirectory), name)) {
+  if (findMcpSource(readConfigSources(layers, workingDirectory), name)) {
     throw new Error(`MCP server "${name}" already exists`);
   }
 
@@ -1901,7 +1905,7 @@ export const createMcpConfig = (
 };
 
 export const updateMcpConfig = (name: string, updates: Record<string, unknown>, workingDirectory?: string) => {
-  const source = findMcpSource(readMcpSources(readConfigLayers(workingDirectory), workingDirectory), name);
+  const source = findMcpSource(readConfigSources(readConfigLayers(workingDirectory), workingDirectory), name);
   if (!source) {
     throw new Error(`MCP server "${name}" not found`);
   }
@@ -1916,7 +1920,7 @@ export const updateMcpConfig = (name: string, updates: Record<string, unknown>, 
 };
 
 export const deleteMcpConfig = (name: string, workingDirectory?: string) => {
-  const source = findMcpSource(readMcpSources(readConfigLayers(workingDirectory), workingDirectory), name);
+  const source = findMcpSource(readConfigSources(readConfigLayers(workingDirectory), workingDirectory), name);
   if (!source || !deleteMcpEntry(source.config, name)) {
     throw new Error(`MCP server "${name}" not found`);
   }
@@ -1990,7 +1994,7 @@ const getJsonEntrySource = (
   return { section: null, config: null, path: null, exists: false, sectionKey: null, legacy: false };
 };
 
-const getJsonWriteTarget = (
+export const getJsonWriteTarget = (
   layers: ReturnType<typeof readConfigLayers>,
   preferredScope: AgentScope | CommandScope
 ) => {
@@ -2683,14 +2687,7 @@ export const upsertProviderConfig = (
   options: { hasStoredAuth?: boolean } = {},
 ) => {
   const layers = readConfigLayers(workingDirectory);
-  const validated = validateCustomProviderConfig(providerId, config, { ...options, layers });
-  if (!validated.ok) {
-    const error = new Error(validated.error) as Error & { statusCode?: number };
-    error.statusCode = 400;
-    throw error;
-  }
-
-  let targetPath: string | null | undefined = getUserProviderPath(layers, validated.value.providerId);
+  let targetPath: string | null | undefined = getUserProviderPath(layers, providerId);
 
   if (scope === 'project') {
     if (!workingDirectory) {
@@ -2707,8 +2704,14 @@ export const upsertProviderConfig = (
   }
 
   const targetConfig = getConfigForPath(layers, targetPath) as Record<string, unknown>;
-  const existing = readSectionEntry(targetConfig, 'providers', validated.value.providerId).value;
-  const mergedConfig = mergeCustomProviderConfig(existing, validated.value.config);
+  const stored = readSectionEntry(targetConfig, 'providers', providerId);
+  const validated = validateCustomProviderConfig(providerId, config, { ...options, layers, storedPackage: toProviderEntity(stored.value).package });
+  if (!validated.ok) {
+    const error = new Error(validated.error) as Error & { statusCode?: number };
+    error.statusCode = 400;
+    throw error;
+  }
+  const mergedConfig = mergeCustomProviderConfig(stored, validated.value.config);
   writeSectionEntry(targetConfig, 'providers', validated.value.providerId, mergedConfig);
 
   if (Array.isArray(targetConfig.disabled_providers)) {
@@ -3278,39 +3281,6 @@ export const getSkillSources = (
   };
 };
 
-export const readSkillSupportingFile = (skillDir: string, relativePath: string): string | null => {
-  const fullPath = path.join(skillDir, relativePath);
-  if (!fs.existsSync(fullPath)) return null;
-  return fs.readFileSync(fullPath, 'utf8');
-};
-
-export const writeSkillSupportingFile = (skillDir: string, relativePath: string, content: string): void => {
-  const fullPath = path.join(skillDir, relativePath);
-  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-  fs.writeFileSync(fullPath, content, 'utf8');
-};
-
-export const deleteSkillSupportingFile = (skillDir: string, relativePath: string): void => {
-  const fullPath = path.join(skillDir, relativePath);
-  if (fs.existsSync(fullPath)) {
-    fs.unlinkSync(fullPath);
-    let parentDir = path.dirname(fullPath);
-    while (parentDir !== skillDir) {
-      try {
-        const entries = fs.readdirSync(parentDir);
-        if (entries.length === 0) {
-          fs.rmdirSync(parentDir);
-          parentDir = path.dirname(parentDir);
-        } else {
-          break;
-        }
-      } catch {
-        break;
-      }
-    }
-  }
-};
-
 const validateSkillName = (skillName: string): void => {
   if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$/.test(skillName) || skillName.length > 64) {
     throw new Error(`Invalid skill name "${skillName}". Must be 1-64 lowercase alphanumeric characters with hyphens, cannot start or end with hyphen.`);
@@ -3341,7 +3311,6 @@ export const createSkill = (skillName: string, config: Record<string, unknown>, 
       : getUserSkillDir(skillName);
   }
   
-  fs.mkdirSync(targetDir, { recursive: true });
   const targetPath = path.join(targetDir, 'SKILL.md');
   
   const {
@@ -3371,14 +3340,24 @@ export const createSkill = (skillName: string, config: Record<string, unknown>, 
     applyModelInvocation(frontmatter, true);
   }
   
-  writeMdFile(targetPath, frontmatter, typeof instructions === 'string' ? instructions : '');
-  
-  if (supportingFilesData && Array.isArray(supportingFilesData)) {
-    for (const file of supportingFilesData) {
-      if (file.path && file.content !== undefined) {
-        writeSkillSupportingFile(targetDir, file.path, file.content);
-      }
+  const supportingFiles = Array.isArray(supportingFilesData)
+    ? supportingFilesData.filter((file) => file.path && file.content !== undefined)
+    : [];
+
+  const createdDir = fs.mkdirSync(targetDir, { recursive: true });
+  try {
+    for (const file of supportingFiles) {
+      assertSkillSupportingFilePath(targetDir, file.path);
     }
+    writeMdFile(targetPath, frontmatter, typeof instructions === 'string' ? instructions : '');
+    for (const file of supportingFiles) {
+      writeSkillSupportingFile(targetDir, file.path, file.content);
+    }
+  } catch (error) {
+    if (createdDir) {
+      fs.rmSync(createdDir, { recursive: true, force: true });
+    }
+    throw error;
   }
 };
 
@@ -3392,6 +3371,15 @@ export const updateSkill = (skillName: string, updates: Record<string, unknown>,
   const mdDir = path.dirname(mdPath);
   const mdData = parseMdFile(mdPath);
   let mdModified = false;
+
+  const supportingFileChanges: Array<{ delete?: boolean; path?: string; content?: string }> = Array.isArray(updates?.supportingFiles)
+    ? updates.supportingFiles
+    : [];
+  for (const file of supportingFileChanges) {
+    if (file.path && (file.delete || file.content !== undefined)) {
+      assertSkillSupportingFilePath(mdDir, file.path);
+    }
+  }
   
   for (const [field, value] of Object.entries(updates || {})) {
     if (field === 'scope' || field === 'source' || field === 'targetPath' || field === 'renameTo') continue;
@@ -3404,7 +3392,7 @@ export const updateSkill = (skillName: string, updates: Record<string, unknown>,
     }
     
     if (field === 'supportingFiles' && Array.isArray(value)) {
-      for (const file of value as Array<{ delete?: boolean; path?: string; content?: string }>) {
+      for (const file of supportingFileChanges) {
         if (file.delete && file.path) {
           deleteSkillSupportingFile(mdDir, file.path);
         } else if (file.path && file.content !== undefined) {
@@ -3431,44 +3419,24 @@ export const updateSkill = (skillName: string, updates: Record<string, unknown>,
   }
 };
 
-export const deleteSkill = (skillName: string, workingDirectory?: string): void => {
-  let deleted = false;
-  
-  if (workingDirectory) {
-    const projectDir = getProjectSkillDir(workingDirectory, skillName);
-    if (fs.existsSync(projectDir)) {
-      fs.rmSync(projectDir, { recursive: true, force: true });
-      deleted = true;
-    }
-    
-    const claudeDir = getClaudeSkillDir(workingDirectory, skillName);
-    if (fs.existsSync(claudeDir)) {
-      fs.rmSync(claudeDir, { recursive: true, force: true });
-      deleted = true;
-    }
-
-    const projectAgentsDir = getProjectAgentsSkillDir(workingDirectory, skillName);
-    if (fs.existsSync(projectAgentsDir)) {
-      fs.rmSync(projectAgentsDir, { recursive: true, force: true });
-      deleted = true;
-    }
+export const deleteSkill = (
+  skillName: string,
+  workingDirectory: string | undefined,
+  location: Pick<DiscoveredSkill, 'scope' | 'source'> & { installationId?: string | undefined },
+): string | null => {
+  const { installationId } = location;
+  if (!skillName || skillName.trim() !== skillName || skillName === '.' || skillName.includes('..')
+    || /[\\/\0:]/.test(skillName) || path.basename(skillName) !== skillName) {
+    throw new Error('Invalid skill folder name');
   }
-  
-  const userDir = getUserSkillDir(skillName);
-  if (fs.existsSync(userDir)) {
-    fs.rmSync(userDir, { recursive: true, force: true });
-    deleted = true;
-  }
-
-  const userAgentsDir = getUserAgentsSkillDir(skillName);
-  if (fs.existsSync(userAgentsDir)) {
-    fs.rmSync(userAgentsDir, { recursive: true, force: true });
-    deleted = true;
-  }
-  
-  if (!deleted) {
-    throw new Error(`Skill "${skillName}" not found`);
-  }
+  const directory = selectedSkillDirectory(location, skillName, workingDirectory, OPENCODE_CONFIG_DIR)
+    ?? defaultSkillDeletionDirectory(skillName, workingDirectory, location, OPENCODE_CONFIG_DIR);
+  const parsed = parseMdFile(path.join(directory, 'SKILL.md'));
+  if (parsed.frontmatter?.name !== skillName) throw new Error('Skill name does not match its folder');
+  const id = readSkillInstallationId(directory);
+  if (installationId && !installationId.startsWith('root:') && installationId !== id) throw new Error('The installed skill changed. Refresh the catalog.');
+  fs.rmSync(directory, { recursive: true });
+  return id;
 };
 
 const isPathInside = (candidatePath: string, parentPath: string): boolean => {

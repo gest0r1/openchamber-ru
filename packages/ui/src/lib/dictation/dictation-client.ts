@@ -4,17 +4,21 @@ import { refreshRuntimeUrlAuthToken } from '@/lib/runtime-auth';
 import { openRuntimeWebSocket } from '@/lib/relay/runtime-socket';
 import { type RelayTunnelWebSocket } from '@/lib/relay/tunnel-client';
 import { delay } from '@/lib/timing/delay';
+import { formatMessage, useI18nStore } from '@/lib/i18n';
 
 export interface DictationStartOptions {
-    provider?: 'local' | 'openai-compatible';
+    provider?: 'local' | 'openai-compatible' | 'opencode';
+    opencode?: { model: string; prompt?: string };
     language?: string;
     localModel?: string;
+    localVocabulary?: string;
     correct?: boolean;
     openaiCompatible?: {
         baseUrl?: string;
         model?: string;
         apiKey?: string;
         endpointPath?: string;
+        keyProvider?: string;
         prompt?: string;
     };
 }
@@ -28,6 +32,7 @@ export interface DictationServerMessage {
     error?: string;
     retryable?: boolean;
     reasonCode?: string;
+    opencodeVoice?: boolean;
 }
 
 export type DictationClientMessage =
@@ -58,6 +63,10 @@ const RECONNECT_DELAYS_MS = [200, 500, 1000, 2000, 5000];
 const RECONNECT_BUDGET_MS = 15000;
 const CONNECTION_LOST = 'Dictation connection lost';
 const COMPLETED_FINAL_TTL_MS = 60000;
+const unsupportedVoiceError = () => new Error(formatMessage(
+    useI18nStore.getState().dictionary,
+    'settings.voice.opencode.unsupported',
+));
 
 type ConnectionStatusListener = (connected: boolean) => void;
 type PartialListener = (dictationId: string, text: string) => void;
@@ -92,6 +101,7 @@ interface PendingFinish {
 
 export class DictationClient {
     private socket: RelayTunnelWebSocket | null = null;
+    private supportsOpenCodeVoice = false;
     private connectPromise: Promise<void> | null = null;
     private idleCloseTimer: ReturnType<typeof setTimeout> | null = null;
     private reconnectPromise: Promise<void> | null = null;
@@ -113,6 +123,10 @@ export class DictationClient {
 
     get isConnected(): boolean {
         return this.socket?.readyState === WebSocket.OPEN;
+    }
+
+    get runtimeGeneration(): number {
+        return this.reconnectGeneration;
     }
 
     subscribeConnectionStatus(listener: ConnectionStatusListener): () => void {
@@ -193,6 +207,7 @@ export class DictationClient {
                             return;
                         }
                         this.socket = socket;
+                        this.supportsOpenCodeVoice = message.opencodeVoice === true;
                         this.resendPendingStarts();
                         this.notifyConnection(true);
                         resolve();
@@ -342,19 +357,26 @@ export class DictationClient {
         options: DictationStartOptions,
         isCancelled: () => boolean,
     ): Promise<{ ackSeq: number }> {
-        await this.ensureConnected();
+        this.markActive(dictationId);
+        try {
+            await this.ensureConnected();
+        } catch (error) {
+            this.releaseDictation(dictationId);
+            throw error;
+        }
         if (isCancelled()) {
             throw new Error('Dictation cancelled');
         }
-        if (!this.activeIds.has(dictationId)) {
-            this.activeIds.add(dictationId);
-            this.activeDictations += 1;
+        if (options.provider === 'opencode' && !this.supportsOpenCodeVoice) {
+            this.releaseDictation(dictationId);
+            throw unsupportedVoiceError();
         }
-        this.clearIdleCloseTimer();
+        this.markActive(dictationId);
 
         return new Promise<{ ackSeq: number }>((resolve, reject) => {
             const timeout = setTimeout(() => {
                 this.pendingStarts.delete(dictationId);
+                this.send({ type: 'cancel', dictationId });
                 this.releaseDictation(dictationId);
                 reject(new Error('Dictation start timed out'));
             }, START_TIMEOUT_MS);
@@ -382,6 +404,14 @@ export class DictationClient {
                 reject(new Error(CONNECTION_LOST));
             }
         });
+    }
+
+    private markActive(dictationId: string): void {
+        if (!this.activeIds.has(dictationId)) {
+            this.activeIds.add(dictationId);
+            this.activeDictations += 1;
+        }
+        this.clearIdleCloseTimer();
     }
 
     sendDictationStreamChunk(dictationId: string, seq: number, audioBase64: string): boolean {
@@ -611,6 +641,11 @@ export class DictationClient {
     private resendPendingStarts(): void {
         for (const [dictationId, pending] of this.pendingStarts) {
             if (!pending.needsResend) {
+                continue;
+            }
+            if (pending.options.provider === 'opencode' && !this.supportsOpenCodeVoice) {
+                this.pendingStarts.delete(dictationId);
+                pending.reject(unsupportedVoiceError());
                 continue;
             }
             if (

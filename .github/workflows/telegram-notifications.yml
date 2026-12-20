@@ -1,6 +1,12 @@
 name: Telegram change quality gate
 
 on:
+  pull_request:
+    paths:
+      - 'packages/web/server/lib/notifications/telegram*'
+      - 'packages/web/server/lib/opencode/session-activity*'
+      - 'scripts/telegram-opencode-v2-smoke.mjs'
+      - 'package.json'
   push:
     branches:
       - feature/telegram-notifications-v2
@@ -25,13 +31,13 @@ jobs:
       - name: Test Telegram regressions
         run: |
           cd packages/web
-          bun run test server/lib/notifications/telegram-watch.test.js server/lib/notifications/telegram-delivery.test.js server/lib/notifications/telegram-approval.test.js server/lib/notifications/telegram-routes.test.js server/lib/opencode/session-activity.test.js server/lib/spaces/space-fetch.test.js server/lib/openchamber-control/service.test.js server/lib/agent-tool/runtime.test.js
+          bun run vitest run server/lib/notifications/telegram-watch.test.js server/lib/notifications/telegram-delivery.test.js server/lib/notifications/telegram-approval.test.js server/lib/notifications/telegram-routes.test.js server/lib/opencode/session-activity.test.js server/lib/spaces/space-fetch.test.js server/lib/openchamber-control/service.test.js server/lib/agent-tool/runtime.test.js
       - name: Real OpenCode v2 API smoke (no model, no Telegram credentials)
         timeout-minutes: 8
         run: |
           curl -fsSL --retry 3 https://opencode.ai/v2/install -o "$RUNNER_TEMP/opencode-install.sh"
-          bash "$RUNNER_TEMP/opencode-install.sh" --version 2.0.32 --no-modify-path
-          OPENCODE_SMOKE_BINARY="$HOME/.opencode/bin/opencode" node scripts/telegram-opencode-v2-smoke.mjs
+          bash "$RUNNER_TEMP/opencode-install.sh" --version "$(node -p "require('./package.json').dependencies['@opencode/client']")" --no-modify-path
+          OPENCODE_SMOKE_BINARY="$HOME/.opencode/bin/opencode" node --import ./packages/web/scripts/register-server-sources.mjs --conditions=openchamber-source scripts/telegram-opencode-v2-smoke.mjs
       - name: Check changed source files
         run: bun run check:changed
       - name: Build web UI

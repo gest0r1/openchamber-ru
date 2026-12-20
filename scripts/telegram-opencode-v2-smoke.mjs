@@ -98,7 +98,7 @@ try {
     'Live session ancestry must block premature parent completion');
   assert.equal(await probe.hasWorkingDescendants(parent.id, {}, true), false,
     'An empty active map must not contain working descendants');
-  assert.equal(await probe.hasRunningShells(parent.id, workspace), false,
+  assert.equal(await probe.hasRunningShells(workspace), false,
     'Real /api/shell should return no running job on clean session');
   assert.equal(await probe.hasBlockingRequests(parent.id, workspace), false,
     'Real forms/permissions should be readable and initially empty');

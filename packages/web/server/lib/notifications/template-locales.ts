@@ -21,6 +21,28 @@ const en = {
   shareAnswersTitle: '{count} answers to shared pages',
 };
 
+const ru = {
+  readyTitle: '{agent_name} готов к работе',
+  readyMessage: '{model_name} завершила задачу',
+  errorTitle: 'Ошибка инструмента',
+  errorBody: 'Произошла ошибка',
+  questionTitle: 'Нужен ваш ответ',
+  questionBody: 'Агент ждёт вашего ответа',
+  permissionTitle: 'Требуется разрешение',
+  permissionBody: 'Агент ждёт вашего подтверждения',
+  planModeTitle: 'Перейти в режим планирования',
+  buildModeTitle: 'Перейти в режим разработки',
+  reviewCleanTitle: 'Проверка завершена',
+  reviewCleanBody: 'Открытых замечаний нет',
+  reviewDisputedTitle: 'Для завершения проверки нужно ваше решение',
+  reviewDisputedBody: 'Остались спорные замечания',
+  reviewLimitTitle: 'Проверка остановлена после пяти циклов',
+  reviewLimitBody: 'Остались открытые замечания',
+  reviewFailedTitle: 'Не удалось провести проверку',
+  shareAnswerTitle: '{label} ответил на «{title}»',
+  shareAnswersTitle: 'Ответов на опубликованные страницы — {count}',
+};
+
 const de = {
   readyTitle: '{agent_name} ist bereit',
   readyMessage: '{model_name} hat die Aufgabe abgeschlossen',
@@ -329,6 +351,50 @@ const he = {
   shareAnswersTitle: '{count} תשובות לדפים ששותפו',
 };
 
+const it = {
+  readyTitle: '{agent_name} è pronto',
+  readyMessage: "{model_name} ha completato l'attività",
+  errorTitle: 'Errore dello strumento',
+  errorBody: 'Si è verificato un errore',
+  questionTitle: 'Input richiesto',
+  questionBody: 'L’agente attende la tua risposta',
+  permissionTitle: 'Serve un’autorizzazione',
+  permissionBody: 'L’agente attende la tua approvazione',
+  planModeTitle: 'Passa alla modalità piano',
+  buildModeTitle: 'Passa alla modalità build',
+  reviewCleanTitle: 'Revisione completata',
+  reviewCleanBody: 'Nessun rilievo rimasto',
+  reviewDisputedTitle: 'La revisione richiede una tua decisione',
+  reviewDisputedBody: 'Alcuni rilievi sono ancora contestati',
+  reviewLimitTitle: 'Revisione interrotta dopo cinque cicli',
+  reviewLimitBody: 'Ci sono ancora rilievi aperti',
+  reviewFailedTitle: 'Revisione non riuscita',
+  shareAnswerTitle: '{label} ha risposto a “{title}”',
+  shareAnswersTitle: '{count} risposte alle pagine condivise',
+};
+
+const gl = {
+  readyTitle: '{agent_name} está preparado',
+  readyMessage: '{model_name} completou a tarefa',
+  errorTitle: 'Erro da ferramenta',
+  errorBody: 'Produciuse un erro',
+  questionTitle: 'Necesítase unha resposta',
+  questionBody: 'O axente agarda a túa resposta',
+  permissionTitle: 'Necesítase permiso',
+  permissionBody: 'O axente agarda a túa aprobación',
+  planModeTitle: 'Cambiar ao modo plan',
+  buildModeTitle: 'Cambiar ao modo build',
+  reviewCleanTitle: 'Revisión rematada',
+  reviewCleanBody: 'Non queda ningún achado',
+  reviewDisputedTitle: 'A revisión precisa da túa decisión',
+  reviewDisputedBody: 'Algúns achados seguen en disputa',
+  reviewLimitTitle: 'Revisión detida tras cinco roldas',
+  reviewLimitBody: 'Aínda hai achados abertos',
+  reviewFailedTitle: 'A revisión fallou',
+  shareAnswerTitle: '{label} respondeu a «{title}»',
+  shareAnswersTitle: '{count} respostas a páxinas compartidas',
+};
+
 export const NOTIFICATION_TEXT_BY_LOCALE = {
   en,
   de,
@@ -337,6 +403,7 @@ export const NOTIFICATION_TEXT_BY_LOCALE = {
   'zh-CN': zhCN,
   'zh-TW': zhTW,
   uk,
+  ru,
   es,
   'pt-BR': ptBR,
   ko,
@@ -345,9 +412,32 @@ export const NOTIFICATION_TEXT_BY_LOCALE = {
   tr,
   ar,
   he,
+  it,
+  gl,
 };
 
 const DEFAULT_NOTIFICATION_LOCALE = 'en';
+
+const TURN_NOTIFICATION_TITLES = {
+  en: { workDone: 'Work looks done', waitingOnYou: 'Waiting on you' },
+  ru: { workDone: 'Похоже, работа завершена', waitingOnYou: 'Нужен ваш ответ' },
+  de: { workDone: 'Die Arbeit scheint fertig', waitingOnYou: 'Der Agent wartet auf dich' },
+  fr: { workDone: 'Le travail semble terminé', waitingOnYou: 'L’agent attend votre réponse' },
+  nl: { workDone: 'Het werk lijkt klaar', waitingOnYou: 'De agent wacht op je' },
+  'zh-CN': { workDone: '工作似乎已完成', waitingOnYou: '智能体正在等你' },
+  'zh-TW': { workDone: '工作似乎已完成', waitingOnYou: '代理程式正在等你' },
+  uk: { workDone: 'Робота, схоже, завершена', waitingOnYou: 'Агент чекає на тебе' },
+  es: { workDone: 'El trabajo parece terminado', waitingOnYou: 'El agente espera tu respuesta' },
+  'pt-BR': { workDone: 'O trabalho parece concluído', waitingOnYou: 'O agente está esperando por você' },
+  ko: { workDone: '작업이 끝난 것 같아요', waitingOnYou: '에이전트가 응답을 기다려요' },
+  pl: { workDone: 'Praca wygląda na zakończoną', waitingOnYou: 'Agent czeka na Ciebie' },
+  ja: { workDone: '作業が完了したようです', waitingOnYou: 'エージェントがあなたの返答を待っています' },
+  tr: { workDone: 'İş tamamlanmış görünüyor', waitingOnYou: 'Ajan yanıtını bekliyor' },
+  ar: { workDone: 'يبدو أن العمل قد انتهى', waitingOnYou: 'الوكيل بانتظار ردّك' },
+  he: { workDone: 'נראה שהעבודה הסתיימה', waitingOnYou: 'הסוכן מחכה לתשובה שלך' },
+  it: { workDone: 'Il lavoro sembra finito', waitingOnYou: 'L’agente ti sta aspettando' },
+  gl: { workDone: 'O traballo parece rematado', waitingOnYou: 'O axente agarda a túa resposta' },
+} satisfies Record<keyof typeof NOTIFICATION_TEXT_BY_LOCALE, { workDone: string; waitingOnYou: string }>;
 
 const isNotificationLocale = (value: string): value is keyof typeof NOTIFICATION_TEXT_BY_LOCALE =>
   Object.hasOwn(NOTIFICATION_TEXT_BY_LOCALE, value);
@@ -373,11 +463,14 @@ export function notificationTexts(locale: string | null | undefined) {
 
 export function defaultNotificationTemplates(locale: string | null | undefined) {
   const texts = notificationTexts(locale);
+  const turnTitles = TURN_NOTIFICATION_TITLES[normalizeNotificationLocale(locale)];
   return {
     completion: { title: texts.readyTitle, message: texts.readyMessage },
     error: { title: texts.errorTitle, message: '{last_message}' },
     question: { title: texts.questionTitle, message: '{last_message}' },
     subtask: { title: texts.readyTitle, message: texts.readyMessage },
+    workDone: { title: turnTitles.workDone, message: '{last_message}' },
+    waitingOnYou: { title: turnTitles.waitingOnYou, message: '{last_message}' },
   };
 }
 

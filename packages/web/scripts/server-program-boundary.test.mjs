@@ -41,6 +41,10 @@ function fixture() {
   for (const name of ['server-program-boundary.mjs', 'check-server-types.mjs', 'build-server.mjs']) {
     fs.copyFileSync(path.join(scripts, name), path.join(web, 'scripts', name));
   }
+  fs.mkdirSync(path.join(root, 'scripts/lib'), { recursive: true });
+  for (const name of ['bun-executable.mjs', 'fast-gate.mjs']) {
+    fs.copyFileSync(new URL(`../../../scripts/lib/${name}`, import.meta.url), path.join(root, 'scripts/lib', name));
+  }
   return { root, web };
 }
 

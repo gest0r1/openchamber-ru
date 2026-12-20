@@ -6,17 +6,21 @@ import type { RequestOriginChecker, createRequestSecurityRuntime } from '../secu
 import type { createUiAuth } from '../ui-auth/ui-auth.js';
 import type { BridgeOptions, EventRouting, StreamSocket, UpstreamConnection } from './contracts.js';
 import type { GlobalMessageStreamHub } from './global-hub.js';
-import { isOpaqueOriginRequest, isPasswordlessSocketOriginAllowed } from '../security/request-security.js';
+import { isOpaqueOriginRequest, isPasswordlessSocketOriginAllowed, needsSocketAuth } from '../security/request-security.js';
+import { trackRequestClientConnection } from '../client-auth/client-connections.js';
 
 import { parseRequestPathname } from '../terminal/terminal-ws-protocol.js';
 import {
   MESSAGE_STREAM_DIRECTORY_WS_PATH,
   MESSAGE_STREAM_GLOBAL_WS_PATH,
   MESSAGE_STREAM_WS_HEARTBEAT_INTERVAL_MS,
+  MESSAGE_STREAM_WS_HEARTBEAT_QUERY_PARAM,
+  resolveMessageStreamWsHeartbeat,
   serializeMessageStreamWsEvent,
   sendSerializedMessageStreamWsFrame,
 } from './protocol.js';
 import { createGlobalMessageStreamHub } from './global-hub.js';
+import { isOwnOriginClient } from '../upstreams/own-origin.js';
 import { createGlobalMessageStreamWsBridge } from './global-ws-bridge.js';
 import { acceptDirectoryMessageStreamWsConnection } from './directory-ws-bridge.js';
 import {
@@ -56,6 +60,7 @@ export function createGlobalUiEventBroadcaster<SseClient>({
     if (hasSseClients) {
       const serializedPayload = JSON.stringify(payload);
       for (const res of sseClients) {
+        if (options.remote && isOwnOriginClient(res)) continue;
         try {
           writeSseEvent(res, payload, serializedPayload);
         } catch {
@@ -126,10 +131,16 @@ export function createMessageStreamWsRuntime({
     const isGlobalStream = pathname === MESSAGE_STREAM_GLOBAL_WS_PATH;
     const requestedLastEventId = requestUrl.searchParams.get('lastEventId')?.trim() || '';
     const requestedDirectory = requestUrl.searchParams.get('directory')?.trim() || '';
+    const heartbeat = resolveMessageStreamWsHeartbeat(
+      requestUrl.searchParams.get(MESSAGE_STREAM_WS_HEARTBEAT_QUERY_PARAM),
+      heartbeatIntervalMs,
+    );
 
     if (isGlobalStream) {
       globalBridge.accept(socket, {
+        scopedGaps: requestUrl.searchParams.get('scopedGaps') === '1',
         requestedLastEventId,
+        heartbeat,
       });
       return;
     }
@@ -148,7 +159,7 @@ export function createMessageStreamWsRuntime({
       processForwardedEventPayload,
       wsClients,
       triggerHealthCheck,
-      heartbeatIntervalMs,
+      heartbeatIntervalMs: heartbeat.intervalMs,
       upstreamStallTimeoutMs,
       upstreamReconnectDelayMs,
       fetchImpl,
@@ -168,11 +179,11 @@ export function createMessageStreamWsRuntime({
           rejectWebSocketUpgrade(socket, 403, 'Invalid origin');
           return;
         }
-        if (!uiAuthController?.enabled && !await isPasswordlessSocketOriginAllowed(req, isRequestOriginAllowed)) {
+        if (!needsSocketAuth(uiAuthController?.enabled, req) && !await isPasswordlessSocketOriginAllowed(req, isRequestOriginAllowed)) {
           rejectWebSocketUpgrade(socket, 403, 'Invalid origin');
           return;
         }
-        if (uiAuthController?.enabled) {
+        if (needsSocketAuth(uiAuthController?.enabled, req)) {
           const sessionToken = await uiAuthController?.ensureSessionToken?.(req, null);
           if (!sessionToken) {
             rejectWebSocketUpgrade(socket, 401, 'UI authentication required');
@@ -187,6 +198,7 @@ export function createMessageStreamWsRuntime({
         }
 
         wsServer.handleUpgrade(req, socket, head, (ws) => {
+          ws.once('close', trackRequestClientConnection(req, () => ws.terminate()));
           wsServer.emit('connection', ws, req);
         });
       } catch {

@@ -4,6 +4,9 @@ import { z } from "zod"
 import type { JsonValue, Metadata, ToolInput, ToolState } from "./model"
 import { opencodeNamespaceTool } from "./opencode-namespace-tools"
 import { normalizeToolName, type ToolName } from "./tool-name"
+import { commandPreview, labelPreview } from "./toolRowPreview"
+import { renderPageShareSchema, renderedShareIsAuthored, shareBesidePage, type RenderedPageShare } from "./renderPageShare"
+import { questionList } from "./questionInput"
 import { booleanish, optionalCount, optionalText } from "./toolInputSchemas"
 
 export { normalizeToolName, opencodeNamespaceTool, type ToolName }
@@ -67,7 +70,6 @@ export const isWebTool = (toolName: ToolName): boolean => WEB_TOOLS.has(normaliz
 export const isWebSearchTool = (toolName: ToolName): boolean => normalizeToolName(toolName) === OPENCODE_TOOLS.websearch
 
 
-
 const inputSchema = z
   .object({
     path: optionalText,
@@ -90,7 +92,7 @@ const inputSchema = z
     query: optionalText,
     url: optionalText,
     code: optionalText,
-    questions: z.array(z.unknown()).optional().catch(undefined),
+    questions: questionList.optional().catch(undefined),
     action: optionalText,
     parameters: z
       .object({
@@ -147,24 +149,6 @@ type ParsedInput = z.infer<typeof inputSchema>
 
 const readInput = (input: ToolInput | undefined): ParsedInput => inputSchema.parse(input ?? {})
 
-const renderPageShareObjectSchema = z.object({
-  recipients: z.array(z.string()).catch([]),
-  summary: optionalText,
-  expectAnswer: booleanish,
-})
-
-const renderPageShareSchema = z.union([
-  renderPageShareObjectSchema,
-  z.string().transform((text, context) => {
-    try {
-      return JSON.parse(text)
-    } catch {
-      context.addIssue({ code: "custom", message: "share is not JSON" })
-      return z.NEVER
-    }
-  }).pipe(renderPageShareObjectSchema),
-])
-
 const renderPageFields = z.object({
   html: z.string().optional().catch(undefined),
   ui: z.string().optional().catch(undefined),
@@ -173,8 +157,6 @@ const renderPageFields = z.object({
   answerLater: booleanish,
   share: renderPageShareSchema.optional().catch(undefined),
 })
-
-export type RenderedPageShare = { recipients: string[]; summary?: string; expectAnswer?: boolean }
 
 const renderPageInputSchema = renderPageFields
   .extend({ parameters: renderPageFields.optional().catch(undefined) })
@@ -403,10 +385,10 @@ export function renderedPage(
   const spilled = spilledCallFields(state.input)
   const html = parsed.parameters?.html ?? parsed.html ?? spilled.html ?? ""
   const ui = parsed.parameters?.ui ?? parsed.ui ?? spilled.ui
-  const page = ui?.trim() ? { html: "", ui } : html.trim() ? { html } : null
+  const share = parsed.parameters?.share ?? parsed.share ?? spilled.share ?? shareBesidePage(state.input)
+  const page = ui?.trim() ? { html: "", ui } : html.trim() ? { html } : renderedShareIsAuthored(share) ? { html: "" } : null
   if (!page) return null
   const title = (parsed.parameters?.title ?? parsed.title ?? spilled.title)?.trim() || pageTitleFromHtml(html)
-  const share = parsed.parameters?.share ?? parsed.share ?? spilled.share
   if (share) {
     if (state.status !== "completed") return null
     const result = openChamberResultSchema.parse(state.metadata ?? {}).openchamber
@@ -544,7 +526,6 @@ export type ToolDescription =
   | { kind: "files"; count: number; files: string[] }
   | { kind: "tools"; calls: Array<{ name: string; count: number; completed: boolean; actions: Array<{ action: string; count: number }> }>; overflow: number }
 
-const MAX_COMMAND_LENGTH = 100
 const MAX_DESCRIBED_TOOL_CALLS = 4
 const MAX_TEXT_LENGTH = 120
 
@@ -553,7 +534,7 @@ const OPENCHAMBER_SECRET_TOOL = "openchamber_secret"
 const OPENCHAMBER_WORKFLOW_TOOL = "openchamber_workflow"
 const OPENCHAMBER_IMAGE_TOOL = "openchamber_image"
 
-const OPENCHAMBER_TOOLS = new Set(["openchamber", "openchamber_schedule", "openchamber_web", "openchamber_memory", "openchamber_knowledge", "openchamber_notify", "openchamber_usage", OPENCHAMBER_RENDER_TOOL, OPENCHAMBER_IMAGE_TOOL, OPENCHAMBER_SECRET_TOOL, OPENCHAMBER_WORKFLOW_TOOL])
+const OPENCHAMBER_TOOLS = new Set(["openchamber", "openchamber_schedule", "openchamber_web", "openchamber_memory", "openchamber_knowledge", "openchamber_notify", "openchamber_usage", "openchamber_actions", OPENCHAMBER_RENDER_TOOL, OPENCHAMBER_IMAGE_TOOL, OPENCHAMBER_SECRET_TOOL, OPENCHAMBER_WORKFLOW_TOOL])
 
 export const isOpenChamberTool = (toolName: ToolName): boolean => OPENCHAMBER_TOOLS.has(normalizeToolName(toolName))
 
@@ -668,7 +649,7 @@ function describeOpencodeNamespaceTool(parsed: ParsedInput): ToolDescription | n
 
 function describeOpenChamberTool(parsed: ParsedInput, input: ToolInput | undefined): ToolDescription | null {
   const label = [parsed.action, secretDetail(parsed.action, input) ?? openChamberDetail(parsed)].filter(Boolean).join(" · ")
-  return label ? { kind: "text", value: label.slice(0, MAX_COMMAND_LENGTH) } : null
+  return label ? { kind: "text", value: labelPreview(label) } : null
 }
 
 const ACTION_PREFIX_BY_TOOL = new Map<string, string>(Object.entries({
@@ -689,7 +670,7 @@ export function openChamberCallSummary(toolName: ToolName, input: ToolInput | un
   if (!OPENCHAMBER_TOOLS.has(tool)) return null
   const parsed = readInput(input)
   const prefix = ACTION_PREFIX_BY_TOOL.get(tool)
-  const raw = parsed.action ?? (tool === "openchamber_notify" ? "send" : undefined)
+  const raw = tool === OPENCHAMBER_RENDER_TOOL ? "page" : tool === OPENCHAMBER_IMAGE_TOOL ? "generate" : parsed.action ?? (tool === "openchamber_notify" ? "send" : undefined)
   const action = raw && prefix && !raw.includes(".") ? `${prefix}.${raw}` : raw
   return { action, detail: secretDetail(action, input) ?? openChamberDetail(parsed) }
 }
@@ -759,7 +740,7 @@ function describeExecute(calls: ExecuteToolCall[], code: string | undefined): To
     counts.set(call.tool, entry)
   }
   if (counts.size === 0) {
-    return code ? { kind: "text", value: code.split("\n")[0].slice(0, MAX_COMMAND_LENGTH) } : null
+    return code ? { kind: "text", value: commandPreview(code) } : null
   }
   const named = [...counts.values()].slice(0, MAX_DESCRIBED_TOOL_CALLS)
   return { kind: "tools", calls: named, overflow: counts.size - named.length }
@@ -775,7 +756,7 @@ export function toolDescription(
 
   switch (name) {
     case OPENCODE_TOOLS.shell:
-      return parsed.command ? { kind: "text", value: parsed.command.split("\n")[0].slice(0, MAX_COMMAND_LENGTH) } : null
+      return parsed.command ? { kind: "text", value: commandPreview(parsed.command) } : null
 
     case OPENCODE_TOOLS.execute:
       return describeExecute(executeToolCalls(metadata), parsed.code)

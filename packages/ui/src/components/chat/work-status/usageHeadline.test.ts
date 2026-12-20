@@ -47,8 +47,12 @@ describe('resolveQuotaProviderId', () => {
     expect(resolveQuotaProviderId('kilo-code')).toBe('kilo');
   });
 
-  test('maps native Claude Agent onto Claude quota', () => {
-    expect(resolveQuotaProviderId('claude-agent')).toBe('claude');
+  test('shares quota across native Claude providers without claiming the retired plugin ID', () => {
+    for (const id of ['claude-agent', 'anthropic', 'claude']) {
+      expect(resolveQuotaProviderId(id)).toBe('claude');
+    }
+    expect(resolveQuotaProviderId('claude-code')).toBe('claude-code');
+    expect(resolveQuotaProviderId('github-copilot')).toBe('github-copilot');
   });
 
   test('is case and whitespace tolerant, and rejects empties', () => {

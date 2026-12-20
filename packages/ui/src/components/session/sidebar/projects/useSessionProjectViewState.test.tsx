@@ -3,10 +3,15 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { ProjectEntry } from '@/lib/api/types';
 import type { DesktopSettings } from '@/lib/desktop';
+import { applyNodeMarks, parseNodeMarks } from '@/lib/locations/nodes-store';
 import { getRuntimeKey } from '@/lib/runtime-switch';
 import { useSessionUIStore } from '@/sync/session-ui-store';
 import { useProjectsStore } from '@/stores/useProjectsStore';
+import { useSessionDisplayStore } from '@/stores/useSessionDisplayStore';
 import { getDeferredSafeStorage } from '@/stores/utils/safeStorage';
+import { ATTENTION_FOCUS_SECTION_ID } from '@/lib/sidebarSections';
+import { focusSidebarSection, useSidebarSectionsUiStore } from '../sections/sectionActions';
+import { sidebarSectionActivityKey } from '../sessionSidebarRowModel';
 import { useSessionProjectViewState } from './useSessionProjectViewState';
 
 const settingsWrites: Array<Partial<DesktopSettings>> = [];
@@ -18,6 +23,8 @@ const writeSettings = async (changes: Partial<DesktopSettings>) => {
 const savedCollapse = () => settingsWrites.map((write) => (
   (write.projects ?? []).flatMap((project) => (project.sidebarCollapsed ? [project.id] : []))
 ));
+
+const NO_PROJECTS: { id: string }[] = [];
 
 class ElementStub implements Partial<Element> {
   nodeType = 1;
@@ -145,6 +152,34 @@ describe('useSessionProjectViewState', () => {
     }
   });
 
+  test('opens the Waiting on me heading expanded on every invocation, even after it was collapsed', async () => {
+    useSidebarSectionsUiStore.setState({ focus: null });
+    const dom = installMinimalDom();
+    const root = createRoot(dom.container);
+    const capture: HookCapture = { renderCount: 0 };
+    const focusKey = sidebarSectionActivityKey(ATTENTION_FOCUS_SECTION_ID);
+    const Harness = () => {
+      const value = useSessionProjectViewState({ isVSCode: true, projects: [] });
+      capture.state = value.state;
+      capture.actions = value.actions;
+      return null;
+    };
+
+    try {
+      await act(async () => root.render(React.createElement(Harness)));
+      await act(async () => focusSidebarSection('attention'));
+      await act(async () => capture.actions!.setCollapsedActivities(new Set([focusKey, 'chats'])));
+      expect(capture.state?.collapsedActivities).toEqual(new Set([focusKey, 'chats']));
+
+      await act(async () => focusSidebarSection('attention'));
+      expect(capture.state?.collapsedActivities).toEqual(new Set(['chats']));
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+      useSidebarSectionsUiStore.setState({ focus: null });
+    }
+  });
+
   test('preserves malformed group storage until explicit user mutation', async () => {
     const storage = getDeferredSafeStorage();
     const malformedCollapse = '{malformed-collapse';
@@ -237,6 +272,28 @@ describe('useSessionProjectViewState', () => {
       await act(async () => useProjectsStore.setState({ hasServerSnapshot: false }));
       await act(async () => useProjectsStore.setState({ hasServerSnapshot: true }));
       expect(capture.state?.collapsedProjects).toEqual(new Set(['remote-a', 'remote-b']));
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  test("keeps a machine's project folded after a reload, which no project list saves", async () => {
+    const path = '/nodes/a1b2c3d4e5f6/srv/notes';
+    getDeferredSafeStorage().setItem('oc.sessions.projectCollapse', JSON.stringify(['local-a', 'machine-notes']));
+    const dom = installMinimalDom();
+    const root = createRoot(dom.container);
+    const capture: HookCapture = { renderCount: 0 };
+    const projects = [{ id: 'local-a', path: '/a', sidebarCollapsed: false }, { id: 'machine-notes', path }];
+    const Harness = () => {
+      capture.state = useSessionProjectViewState({ isVSCode: false, projects, writeSettings }).state;
+      return null;
+    };
+
+    try {
+      await act(async () => root.render(React.createElement(Harness)));
+      await act(async () => useProjectsStore.setState({ hasServerSnapshot: true }));
+      expect(capture.state?.collapsedProjects).toEqual(new Set(['machine-notes']));
     } finally {
       await act(async () => root.unmount());
       dom.restore();
@@ -389,6 +446,36 @@ describe('useSessionProjectViewState', () => {
       ]);
     } finally {
       await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  test('Collapse all folds the sections of a machine listed on its own too', async () => {
+    const dom = installMinimalDom();
+    const root = createRoot(dom.container);
+    const capture: HookCapture = { renderCount: 0 };
+    const Harness = () => {
+      const value = useSessionProjectViewState({ isVSCode: false, projects: NO_PROJECTS, writeSettings });
+      capture.state = value.state;
+      capture.actions = value.actions;
+      return null;
+    };
+    const folded = () => [...capture.state?.collapsedActivities ?? []].filter((key) => key.includes('a1b2c3d4e5f6'));
+
+    try {
+      applyNodeMarks(parseNodeMarks([{ id: 'a1b2c3d4e5f6', state: 'complete', reach: 'online', projects: [{ directory: '/nodes/a1b2c3d4e5f6/srv/app', path: '/srv/app' }] }]));
+      await act(async () => root.render(React.createElement(Harness)));
+      await act(async () => capture.actions!.collapseAll());
+      expect(folded()).toEqual([]);
+
+      useSessionDisplayStore.setState({ splitByComputer: true });
+      await act(async () => capture.actions!.collapseAll());
+      expect(folded()).toEqual(['section:a1b2c3d4e5f6/pinned', 'section:a1b2c3d4e5f6/work']);
+      await act(async () => capture.actions!.expandAll());
+      expect(folded()).toEqual([]);
+    } finally {
+      await act(async () => root.unmount());
+      useSessionDisplayStore.setState({ splitByComputer: false });
       dom.restore();
     }
   });

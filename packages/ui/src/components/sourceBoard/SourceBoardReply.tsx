@@ -1,15 +1,15 @@
 import * as React from 'react';
 
 import { Icon } from '@/components/icon/Icon';
+import { ReferenceMarkdownEditor } from '@/components/references/ReferenceMarkdownEditor';
 import { referenceNumberLabel } from '@/components/references/referencePickerItems';
+import { TrackerReply } from '@/components/references/TrackerReply';
 import { toast } from '@/components/ui';
 import { ButtonTooltip, TooltipLabelWithShortcut } from '@/components/ui/action-toolbar';
 import { Button } from '@/components/ui/button';
-import { Textarea } from '@/components/ui/textarea';
 import { useRuntimeAPIs } from '@/hooks/useRuntimeAPIs';
-import type { RepositoryReference, SourceControlReadContext } from '@/lib/api/types';
+import type { RepositoryReference, SourceControlReadContext, TrackerDescriptor, TrackerItemSummary } from '@/lib/api/types';
 import { useI18n } from '@/lib/i18n';
-import { isIMECompositionEvent } from '@/lib/ime';
 import { formatShortcutForDisplay } from '@/lib/shortcuts';
 import { useSourceControlProvider } from '@/lib/source-control/providers/registry';
 import { reviewLabelsOf } from '@/lib/source-control/reviewLabels';
@@ -35,6 +35,7 @@ export const SourceBoardReply: React.FC<{
 
     const descriptor = useSourceControlProvider(reference.provider);
     const review = reviewLabelsOf(descriptor, { voteLabels });
+    const canReview = descriptor.features.reviews;
     const label = referenceNumberLabel(reference, descriptor);
     const project = { owner: reference.sourceRepo.owner, name: reference.sourceRepo.repo };
     const openPull = reference.kind === 'pull' && reference.state === 'open' ? reference : null;
@@ -78,7 +79,7 @@ export const SourceBoardReply: React.FC<{
 
     const sendVerdict = async (verdict: ReviewVerdict) => {
         const option = review.model === 'verdict' ? review.labels[0].options.find((entry) => entry.verdict === verdict) : null;
-        if (!openPull || busy || !option || (option.requiresBody && !body)) return;
+        if (!openPull || !canReview || busy || !option || (option.requiresBody && !body)) return;
         setBusy(verdict);
         try {
             const input: ReviewChangeRequestInput = {
@@ -107,7 +108,7 @@ export const SourceBoardReply: React.FC<{
     };
 
     const sendVotes = async () => {
-        if (!openPull || busy || review.model !== 'votes' || Object.keys(votes).length === 0) return;
+        if (!openPull || !canReview || busy || review.model !== 'votes' || Object.keys(votes).length === 0) return;
         setBusy('vote');
         try {
             const input: ReviewChangeRequestInput = {
@@ -134,28 +135,21 @@ export const SourceBoardReply: React.FC<{
         }
     };
 
-    const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-        if (isIMECompositionEvent(event)) return;
-        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-            event.preventDefault();
-            void comment();
-        }
-    };
-
     const busyIcon = (kind: Busy) => (busy === kind ? <Icon name="loader-4" className="size-3.5 animate-spin" /> : null);
 
     return (
         <section className="flex flex-col gap-2 border-t border-edge pt-4" aria-label={t('sourceBoard.reply.label')}>
-            <Textarea
+            <ReferenceMarkdownEditor
                 value={text}
-                onChange={(event) => setText(event.target.value)}
-                onKeyDown={onKeyDown}
+                onChange={setText}
+                onSubmit={() => void comment()}
+                onCancel={() => undefined}
                 placeholder={t('sourceBoard.reply.placeholder')}
-                aria-label={t('sourceBoard.reply.label')}
                 disabled={busy !== null}
-                rows={3}
+                field
+                aria-label={t('sourceBoard.reply.label')}
             />
-            {openPull && review.model === 'votes' ? (
+            {openPull && canReview && review.model === 'votes' ? (
                 onLatestRevision ? (
                     <SourceBoardVotes labels={review.labels} votes={votes} onChange={setVotes} disabled={busy !== null} />
                 ) : (
@@ -163,7 +157,7 @@ export const SourceBoardReply: React.FC<{
                 )
             ) : null}
             <div className="flex flex-wrap items-center justify-end gap-2">
-                {openPull && review.model === 'votes' && onLatestRevision && review.labels.some((entry) => entry.permitted.length > 0) ? (
+                {openPull && canReview && review.model === 'votes' && onLatestRevision && review.labels.some((entry) => entry.permitted.length > 0) ? (
                     <ButtonTooltip label={t('contextTooltips.tracker.sendVotes')}>
                         <Button size="sm" variant="outline" onClick={() => void sendVotes()} disabled={busy !== null || Object.keys(votes).length === 0}>
                             {busyIcon('vote') ?? <Icon name="check" className="size-3.5" />}
@@ -171,7 +165,7 @@ export const SourceBoardReply: React.FC<{
                         </Button>
                     </ButtonTooltip>
                 ) : null}
-                {openPull && review.model === 'verdict' ? (
+                {openPull && canReview && review.model === 'verdict' ? (
                     <>
                         <ButtonTooltip label={t('sourceBoard.reply.requestChangesHint')}>
                             <Button
@@ -219,3 +213,11 @@ export const SourceBoardReply: React.FC<{
         </section>
     );
 };
+
+export const SourceBoardTrackerReply: React.FC<{
+    item: TrackerItemSummary;
+    descriptor: TrackerDescriptor;
+    onRefresh: () => void;
+}> = ({ item, descriptor, onRefresh }) => (
+    descriptor.capabilities.comments ? <TrackerReply item={item} onRefresh={onRefresh} /> : null
+);

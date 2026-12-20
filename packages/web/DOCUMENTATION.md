@@ -17,11 +17,30 @@ This package owns the browser build, Vite plugins, development launchers and web
 - `build:server` emits JavaScript, declarations and inline-source maps into
   `build/{server,bin}`. The UI build owns `dist` and cannot erase server output.
   `build` and `prepack` run the server build; development and tests read sources.
+- The shared release artifact contains only `build/{server,bin}` and `dist`.
+  The producer uses the SDK built by `bun install` and skips the separate web
+  OpenCode bundle. Consumers keep their own installed dependencies and SDK.
+  Restoration checks the source commit, web version and archive checksum;
+  consumers that request the artifact fail if verification or extraction fails.
 - The server compiler program is checked before type-checking or deleting the
   previous build. Only implementation sources physically inside this package
   may participate; dependency declarations can remain external.
-- Local and remote `oc-dev` deployment resolves the installed executable from
-  the package's `bin.openchamber`, including when stopping the previous layout.
+- A runtime dependency patched in `bun-patches/` is listed in
+  `bundleDependencies`, so the npm tarball carries the patched copy. Bun's
+  isolated install makes those copies symlinks; bun 1.4.4 and later pack them,
+  bun 1.4.2 leaves them out without an error. Release and canary pack with the
+  bun `packageManager` pins.
+  `check:packed-install` installs the packed tarball outside the repository
+  with bun and npm, runs its checks with the installed package as the working
+  directory so bare imports resolve as they do for its server, fails when that
+  resolves an unpatched zod or a bun-pty that drops output written before its first listener, or when a patched dependency is missing
+  from the list, and runs in release and canary before publishing. It packs the
+  SDK too and points the install at that tarball, because the web package
+  depends on an SDK version that may not be on npm yet. Patches of UI
+  dependencies need no entry: Vite bundles them into `dist`.
+- Local `oc-dev` deployment resolves the installed executable from the
+  package's `bin.openchamber`. Remote deployment uses the package manager's
+  existing global `openchamber` command and restarts the host's service.
 - Runtime JSON, text and CJS siblings are copied beside their emitted importers,
   including built-in extensions. Tests and test-support files are excluded.
   Paired handwritten declarations remain source-side; the 2 declaration-only
@@ -38,9 +57,16 @@ This package owns the browser build, Vite plugins, development launchers and web
 - Test workers leave capacity for loopback handshakes and Git subprocesses. Git operations need a timeout above Vitest's default because subprocess round trips vary with machine load.
 - UI fixtures that import Vite assets execute through Vitest because Bun's raw TypeScript loader cannot load those assets.
 - Tests use isolated configuration and loopback binds. Inherited enterprise policy, pinned endpoints and OpenCode skill-discovery switches cannot determine a test's result; cases that need those settings provide them explicitly.
+- Vitest starts each file with empty global and system Git configuration and clears inherited `GIT_CONFIG*` overrides. Tests that exercise Git configuration supply their own.
 - The development launcher removes names recorded in `OPENCHAMBER_INJECTED_ENV`, including inline replacements, so an app-owned password, desktop runtime or asset path cannot leak into the dev instance. Removing that record from the launch environment preserves inherited values. With the inherited bind removed, the server defaults to loopback; the Vite UI has a separate allowed loopback origin.
 
 ## Decisions
+
+### Why the web suite clears Git overrides before loading tests
+
+Disabling the user's Git config files leaves environment overrides active. They
+reach both fixture commands and Git subprocesses that the server starts during
+the test. Clearing them in Vitest setup covers both paths before modules load.
 
 ### Why declarations are generated separately from the source contracts
 
@@ -48,6 +74,16 @@ The handwritten `.d.ts` files still type source consumers such as VS Code.
 They stay in place and never overwrite inferred declarations in `build`.
 `preserveSymlinks` keeps inferred dependency names portable with Bun's isolated
 install layout. JavaScript checking stays disabled during the build-only step.
+
+### Why patched server dependencies are bundled and not left to the installer
+
+bun applies `patchedDependencies` only to installs of this repository. A user's
+install resolved zod and bun-pty from npm without the patches, so the server
+rejected absent object keys and lost early terminal output there while desktop,
+Docker and development worked. Rewriting the server to work without each patch
+was the alternative: for zod that is 19 schemas, and nothing would stop the
+next schema from relying on the patch again. bun-pty's fix landed upstream in
+0.6.2, so it needs no patch now; it stays bundled, which costs nothing.
 
 ### Why locale imports are sliced and not bundled whole
 
@@ -57,6 +93,10 @@ The startup English dictionary imports feature dictionaries that contain every l
 
 Wide characters can double V8's retained source-text storage for a mostly Latin chunk. ASCII rewriting applies only when its escaped output costs less than the two-byte representation; mostly non-Latin dictionaries keep their smaller original representation.
 
+### Why the emitted server is rewritten to one byte per character
+
+The server runs from the emitted files as they are, and V8 keeps each module's source for the life of the process, at two bytes per character when one character is above U+00FF (an arrow in a log line, a translated string). `build:server` runs `scripts/one-byte-source.mjs` over `build/server`, which rewrites such characters as `\uXXXX` escapes where an escape means the same thing: string literals, comments, regular expressions, identifiers and untagged template text. Tagged template text stays, because the tag sees it raw. Bun's printer decodes escapes in strings and untagged templates and prints regular expressions and tagged template text verbatim, so a file is kept rewritten only when Bun prints it the same before and after; a character inside a regular expression therefore keeps that file as it was (4 files, 0.03 MB). As with the chunks above, a file that would grow past twice its length stays two-byte, and so does one with a wide character the rewrite cannot reach (tagged template text, whitespace, a U+2028 or U+2029 inside a literal, which V8 counts as a line break). Escapes do not move lines, and the script shifts the columns in each rewritten file's adjacent `.map` to match. Source map directives (`//# sourceMappingURL=`, `//# sourceURL=`) stay verbatim. A parse failure of the rewritten text keeps the original too. The desktop main bundle uses the same rewrite. Measured in the desktop app in November 2026: 53 server files and the main bundle, about 2.8 MB of source text held at one byte instead of two.
+
 ### Why the desktop graph is preloaded and not left to dynamic imports
 
 The packaged entry waits for the local server's runtime configuration before its dynamic app import can run. Protocol-gated preloads fetch that graph during the wait while keeping network clients, including phones, from downloading the desktop app.
@@ -64,6 +104,8 @@ The packaged entry waits for the local server's runtime configuration before its
 ### Why React transforms persist on disk and not only in Vite memory
 
 The React Compiler dominates cold development startup, and its output depends on source and compiler configuration. Repository-relative keys and a root placeholder let worktrees reuse that output across restarts without retaining another checkout's paths.
+
+The local verification stand can schedule a cache miss through the plugin's `api.transformMiss`. The original hook handles all other callers and bypasses. The cache still owns the key, lookup, serialization and write. The stand must preserve the plugin's emitted code, source map and diagnostics.
 
 ### Why shared pages use a separate bundle and not the app's chunks
 

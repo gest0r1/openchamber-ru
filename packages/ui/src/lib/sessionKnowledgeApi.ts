@@ -49,7 +49,7 @@ export interface SessionKnowledgeSummary {
 
 const EMPTY_SUMMARY: SessionKnowledgeSummary = { notes: [], plans: [], memory: { global: 0, project: 0 } };
 
-const SUMMARY_FRESH_MS = 5_000;
+const SUMMARY_FRESH_MS = 60_000;
 const summaryCache = new Map<string, { at: number; request: Promise<SessionKnowledgeSummary> }>();
 const summaryCacheKey = (directory: string, sessionId: string | null | undefined): string => (
   `${directory}\u0000${sessionId ?? ''}`
@@ -117,13 +117,14 @@ export const setSessionProjectContextPin = async (
   kind: 'note' | 'plan',
   id: string,
   pinned: boolean,
+  copy?: { body: string; title: string },
 ): Promise<SessionProjectContextPins | null> => {
   invalidateSummary(directory, sessionId);
   try {
     const response = await runtimeFetch('/api/session-knowledge/pin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ directory, sessionId, kind, id, pinned }),
+      body: JSON.stringify({ directory, sessionId, kind, id, pinned, copy }),
       directory,
     });
     if (!response.ok) return null;

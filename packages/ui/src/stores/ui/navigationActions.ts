@@ -1,4 +1,18 @@
-import type { UIStoreSlice } from './types';
+import { clearGuestPageDirtyForGuest, guardGuestPageLeave } from '@/lib/guests/page-dirty';
+import { isMobileSurfaceRuntime } from '@/lib/runtimeSurface';
+import type { UIStore, UIStoreSlice } from './types';
+
+export const isChatCoveredByPage = (state: UIStore): boolean => state.runOverviewKey !== null || (!isMobileSurfaceRuntime() && (
+  state.isScheduledTasksDialogOpen
+  || state.isArchivePageOpen
+  || state.isIntegrationsCatalogOpen
+  || state.isUsageStatsPageOpen
+  || state.isSourceBoardOpen
+  || state.isOverviewOpen
+  || state.worktreesPageProjectId !== null
+  || (state.isolatedSpacesEnabled && state.spacesPageProjectId !== null)
+  || state.openGuestPageId !== null
+));
 
 export const createNavigationActions: UIStoreSlice<
   | 'toggleExpandedInput'
@@ -6,6 +20,7 @@ export const createNavigationActions: UIStoreSlice<
   | 'setSessionSwitcherOpen'
   | 'setSessionDropdownOpen'
   | 'setPendingDiffFile'
+  | 'setPendingCommentLocation'
   | 'setPendingTurnDiffFile'
   | 'setPendingFileNavigation'
   | 'setPendingFileFocusPath'
@@ -14,6 +29,7 @@ export const createNavigationActions: UIStoreSlice<
   | 'setIsMobile'
   | 'toggleCommandPalette'
   | 'setCommandPaletteOpen'
+  | 'setFileContentSearchOpen'
   | 'toggleHelpDialog'
   | 'setHelpDialogOpen'
   | 'setProjectActionsDialogOpen'
@@ -30,6 +46,7 @@ export const createNavigationActions: UIStoreSlice<
   | 'setWorktreesPageProjectId'
   | 'setSpacesPageProjectId'
   | 'setOpenGuestPage'
+  | 'forceCloseGuestPage'
   | 'closeMainSurfaces'
   | 'setSettingsDialogOpen'
   | 'setNewWorktreeDialogOpen'
@@ -85,6 +102,10 @@ export const createNavigationActions: UIStoreSlice<
     });
   },
 
+  setPendingCommentLocation: (location) => {
+    set({ pendingCommentLocation: location });
+  },
+
   setPendingTurnDiffFile: (request) => {
     set({ pendingTurnDiffFile: request });
   },
@@ -121,6 +142,10 @@ export const createNavigationActions: UIStoreSlice<
     set({ isCommandPaletteOpen: open });
   },
 
+  setFileContentSearchOpen: (open) => {
+    set({ isFileContentSearchOpen: open });
+  },
+
   toggleHelpDialog: () => {
     set((state) => ({ isHelpDialogOpen: !state.isHelpDialogOpen }));
   },
@@ -150,57 +175,106 @@ export const createNavigationActions: UIStoreSlice<
   },
 
   setScheduledTasksDialogOpen: (open) => {
-    set(open
-      ? { isScheduledTasksDialogOpen: true, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null }
-      : { isScheduledTasksDialogOpen: false });
+    if (!open) {
+      set({ isScheduledTasksDialogOpen: false });
+      return;
+    }
+    guardGuestPageLeave(() => {
+      set({ isScheduledTasksDialogOpen: true, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null });
+    });
   },
 
   setArchivePageOpen: (open) => {
-    set(open
-      ? { isArchivePageOpen: true, archivePageOpenCount: get().archivePageOpenCount + 1, isUsageStatsPageOpen: false, isIntegrationsCatalogOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, isScheduledTasksDialogOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null }
-      : { isArchivePageOpen: false });
+    if (!open) {
+      set({ isArchivePageOpen: false });
+      return;
+    }
+    guardGuestPageLeave(() => {
+      set({ isArchivePageOpen: true, archivePageOpenCount: get().archivePageOpenCount + 1, isUsageStatsPageOpen: false, isIntegrationsCatalogOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, isScheduledTasksDialogOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null });
+    });
   },
 
   setIntegrationsCatalogOpen: (open) => {
-    set(open
-      ? { isIntegrationsCatalogOpen: true, isArchivePageOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, isScheduledTasksDialogOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null }
-      : { isIntegrationsCatalogOpen: false });
+    if (!open) {
+      set({ isIntegrationsCatalogOpen: false });
+      return;
+    }
+    guardGuestPageLeave(() => {
+      set({ isIntegrationsCatalogOpen: true, isArchivePageOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, isScheduledTasksDialogOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null });
+    });
   },
 
   setUsageStatsPageOpen: (open) => {
-    set(open
-      ? { isUsageStatsPageOpen: true, isSourceBoardOpen: false, isOverviewOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isScheduledTasksDialogOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null }
-      : { isUsageStatsPageOpen: false });
+    if (!open) {
+      set({ isUsageStatsPageOpen: false });
+      return;
+    }
+    guardGuestPageLeave(() => {
+      set({ isUsageStatsPageOpen: true, isSourceBoardOpen: false, isOverviewOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isScheduledTasksDialogOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null });
+    });
   },
 
   setSourceBoardOpen: (open) => {
-    set(open
-      ? { isSourceBoardOpen: true, isOverviewOpen: false, isUsageStatsPageOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isScheduledTasksDialogOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null }
-      : { isSourceBoardOpen: false });
+    if (!open) {
+      set({ isSourceBoardOpen: false });
+      return;
+    }
+    guardGuestPageLeave(() => {
+      set({ isSourceBoardOpen: true, isOverviewOpen: false, isUsageStatsPageOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isScheduledTasksDialogOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null });
+    });
   },
 
   setOverviewOpen: (open) => {
     if (open && !get().overviewFeatureAvailable) return;
-    set(open
-      ? { isOverviewOpen: true, isSourceBoardOpen: false, isUsageStatsPageOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isScheduledTasksDialogOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null }
-      : { isOverviewOpen: false });
+    if (!open) {
+      set({ isOverviewOpen: false });
+      return;
+    }
+    guardGuestPageLeave(() => {
+      set({ isOverviewOpen: true, isSourceBoardOpen: false, isUsageStatsPageOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isScheduledTasksDialogOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null, openGuestPageId: null });
+    });
   },
 
   setWorktreesPageProjectId: (projectId) => {
-    set(projectId
-      ? { worktreesPageProjectId: projectId, spacesPageProjectId: null, isScheduledTasksDialogOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, runOverviewKey: null, openGuestPageId: null }
-      : { worktreesPageProjectId: null });
+    if (!projectId) {
+      set({ worktreesPageProjectId: null });
+      return;
+    }
+    guardGuestPageLeave(() => {
+      set({ worktreesPageProjectId: projectId, spacesPageProjectId: null, isScheduledTasksDialogOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, runOverviewKey: null, openGuestPageId: null });
+    });
   },
 
   setSpacesPageProjectId: (projectId) => {
-    set(projectId
-      ? { spacesPageProjectId: projectId, worktreesPageProjectId: null, isScheduledTasksDialogOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, runOverviewKey: null, openGuestPageId: null }
-      : { spacesPageProjectId: null });
+    if (!projectId) {
+      set({ spacesPageProjectId: null });
+      return;
+    }
+    guardGuestPageLeave(() => {
+      set({ spacesPageProjectId: projectId, worktreesPageProjectId: null, isScheduledTasksDialogOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, runOverviewKey: null, openGuestPageId: null });
+    });
   },
 
   setOpenGuestPage: (id) => {
-    set(id ? { openGuestPageId: id, isScheduledTasksDialogOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null }
-      : { openGuestPageId: null });
+    const current = get().openGuestPageId;
+    if (current === id) return;
+    const apply = () => {
+      set(id ? { openGuestPageId: id, isScheduledTasksDialogOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, runOverviewKey: null }
+        : { openGuestPageId: null });
+    };
+    if (current !== null) {
+      guardGuestPageLeave(apply);
+      return;
+    }
+    apply();
+  },
+
+  forceCloseGuestPage: (expectedId) => {
+    const current = get().openGuestPageId;
+    if (!current) return;
+    if (expectedId !== undefined && current !== expectedId) return;
+    clearGuestPageDirtyForGuest(current);
+    set({ openGuestPageId: null });
   },
 
   closeMainSurfaces: () => {
@@ -208,18 +282,25 @@ export const createNavigationActions: UIStoreSlice<
     if (!state.isScheduledTasksDialogOpen && !state.isArchivePageOpen && !state.isIntegrationsCatalogOpen && !state.isUsageStatsPageOpen && !state.isSourceBoardOpen && !state.isOverviewOpen && !state.worktreesPageProjectId && !state.spacesPageProjectId && !state.runOverviewKey && !state.openGuestPageId) {
       return;
     }
-    set({
-      isScheduledTasksDialogOpen: false,
-      isArchivePageOpen: false,
-      isIntegrationsCatalogOpen: false,
-      isUsageStatsPageOpen: false,
-      isSourceBoardOpen: false,
-      isOverviewOpen: false,
-      worktreesPageProjectId: null,
-      spacesPageProjectId: null,
-      runOverviewKey: null,
-      openGuestPageId: null,
-    });
+    const apply = () => {
+      set({
+        isScheduledTasksDialogOpen: false,
+        isArchivePageOpen: false,
+        isIntegrationsCatalogOpen: false,
+        isUsageStatsPageOpen: false,
+        isSourceBoardOpen: false,
+        isOverviewOpen: false,
+        worktreesPageProjectId: null,
+        spacesPageProjectId: null,
+        runOverviewKey: null,
+        openGuestPageId: null,
+      });
+    };
+    if (state.openGuestPageId !== null) {
+      guardGuestPageLeave(apply);
+      return;
+    }
+    apply();
   },
 
   setSettingsDialogOpen: (open) => {
@@ -234,8 +315,8 @@ export const createNavigationActions: UIStoreSlice<
     });
   },
 
-  setNewWorktreeDialogOpen: (open) => {
-    set({ isNewWorktreeDialogOpen: open });
+  setNewWorktreeDialogOpen: (open, project = null) => {
+    set(open ? { isNewWorktreeDialogOpen: true, newWorktreeDialogProject: project } : { isNewWorktreeDialogOpen: false });
   },
 
   setModelSelectorOpen: (open) => {
@@ -296,14 +377,18 @@ export const createNavigationActions: UIStoreSlice<
   },
 
   setRunOverviewKey: (runKey) => {
-    set(runKey
-      ? { runOverviewKey: runKey, isSessionSwitcherOpen: false, isScheduledTasksDialogOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, openGuestPageId: null }
-      : { runOverviewKey: null });
+    if (!runKey) {
+      set({ runOverviewKey: null });
+      return;
+    }
+    guardGuestPageLeave(() => {
+      set({ runOverviewKey: runKey, isSessionSwitcherOpen: false, isScheduledTasksDialogOpen: false, isArchivePageOpen: false, isIntegrationsCatalogOpen: false, isUsageStatsPageOpen: false, isSourceBoardOpen: false, isOverviewOpen: false, worktreesPageProjectId: null, spacesPageProjectId: null, openGuestPageId: null });
+    });
   },
 
-  requestParallelComposer: (prompt = '') => {
+  requestParallelComposer: (prompt = '', options) => {
     set((state) => ({
-      parallelComposerRequest: { id: (state.parallelComposerRequest?.id ?? 0) + 1, prompt },
+      parallelComposerRequest: { id: (state.parallelComposerRequest?.id ?? 0) + 1, prompt, isolate: options?.isolate === true, plan: options?.plan ?? null },
       isSessionSwitcherOpen: false,
     }));
   },

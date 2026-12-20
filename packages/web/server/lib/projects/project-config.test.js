@@ -23,6 +23,50 @@ const createRuntime = async () => {
 };
 
 describe('project-config runtime', () => {
+  it('keeps an imported loop separate from an authored task with the same name', async () => {
+    const { runtime, cleanup } = await createRuntime();
+    const execution = { prompt: 'Summarize changes', providerID: 'provider', modelID: 'model' };
+    const schedule = { kind: 'cron', cron: '0 0 * * *', timezone: 'UTC' };
+    try {
+      const { task } = await runtime.upsertScheduledTask('project-test', { name: 'Report', schedule, execution });
+      const loop = {
+        scope: 'user', filePath: '/loop/report.md', accountImportId: 'loop:account:report',
+        definition: { name: task.name, schedule, execution, enabled: false },
+      };
+      expect(await runtime.reconcileLoopTasks('project-test', [loop])).toMatchObject([
+        { id: task.id, enabled: true }, { id: loop.accountImportId, loopFile: loop.filePath, enabled: false },
+      ]);
+      expect((await runtime.listScheduledTasks('project-test')).find(({ id }) => id === task.id)?.loopFile).toBeUndefined();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('imports authored task definitions under the store lock without enabling them', async () => {
+    const { runtime, cleanup } = await createRuntime();
+    const incoming = {
+      input: { name: 'Report', schedule: { kind: 'daily', time: '23:00', timezone: 'UTC' }, execution: { prompt: 'Summarize changes', useDefaults: true } },
+      runsOn: 'device_a', enabled: true,
+    };
+    const hints = [];
+    runtime.configureTaskSyncDevice('device_b');
+    const stop = runtime.subscribeTasks((hint) => hints.push(hint));
+    try {
+      const empty = (current) => current === null;
+      expect(await runtime.importScheduledTask('project-test', 'preserved', incoming, empty, () => true, () => true)).toBe('applied');
+      expect(await runtime.importScheduledTask('project-test', 'preserved', null, empty, () => true, () => true)).toBe('changed');
+      expect(await runtime.listSyncTasks('project-test')).toMatchObject([{ id: 'preserved', enabled: false, runsOn: 'device_a' }]);
+      expect(runtime.ownsScheduledTask((await runtime.listSyncTasks('project-test'))[0])).toBe(false);
+      await runtime.upsertScheduledTask('project-test', { ...incoming.input, id: 'preserved', enabled: true }, { origin: 'user' });
+      expect(await runtime.listSyncTasks('project-test')).toMatchObject([{ enabled: true, runsOn: 'device_b' }]);
+      expect(runtime.ownsScheduledTask((await runtime.listSyncTasks('project-test'))[0])).toBe(true);
+      expect(hints).toEqual([undefined, { origin: 'user' }]);
+    } finally {
+      stop();
+      await cleanup();
+    }
+  });
+
   it.each([
     ['claim', 'stop'], ['claim', 'timeout'], ['discard', 'stop'],
     ['discard', 'timeout'], ['clear', 'stop'], ['clear', 'timeout'],
@@ -531,7 +575,9 @@ describe('project-config file naming', () => {
 
       const raw = JSON.parse(await readFile(filePath, 'utf8'));
       expect(raw.scheduledTasks).toHaveLength(1);
-      expect(raw['setup-worktree']).toEqual(['bun install']);
+      const setupPath = runtime.resolveSetupPath(projectID);
+      expect(path.basename(path.dirname(setupPath))).toBe(fileName.replace(/\.json$/, ''));
+      expect(JSON.parse(await readFile(setupPath, 'utf8'))['setup-worktree']).toEqual(['bun install']);
       expect(await runtime.listScheduledTasks(projectID)).toHaveLength(1);
       expect((await runtime.readProjectSetup(projectID)).setupWorktree).toEqual(['bun install']);
     } finally {
@@ -820,6 +866,19 @@ describe('project-config loop reconciliation', () => {
       expect(after[0].schedule.cron).toBe('0 9 * * *');
       expect(after[0].state.nextRunAt).toBe(123456);
       expect(after[0].state.lastStatus).toBe('success');
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('turns off an enabled loop task when its imported file is held and unparseable', async () => {
+    const { runtime, cleanup } = await createRuntime();
+    try {
+      const filePath = '/home/.agents/loops/daily-digest.md';
+      await runtime.reconcileLoopTasks('project-test', [{ ...loop('daily-digest'), scope: 'user', filePath }]);
+      const after = await runtime.reconcileLoopTasks('project-test', [{ scope: 'user', filePath, definition: null, held: true }]);
+      expect(after.map((task) => [task.loopFile, task.enabled])).toEqual([[filePath, false]]);
+      expect((await runtime.listScheduledTasks('project-test'))[0].enabled).toBe(false);
     } finally {
       await cleanup();
     }
@@ -1223,6 +1282,88 @@ describe('project-config loop reconciliation', () => {
       });
       expect(created.created).toBe(true);
       await expect(fsPromises.access(lockPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('persists runningOwner only while running and ignores client-supplied runningOwner on upsert', async () => {
+    const { runtime, cleanup } = await createRuntime();
+    try {
+      const created = await runtime.upsertScheduledTask('project-owner', {
+        name: 'owner-check',
+        enabled: true,
+        schedule: { kind: 'daily', time: '09:00', timezone: 'UTC' },
+        execution: { prompt: 'Run', providerID: 'openai', modelID: 'gpt-4.1' },
+        state: { lastStatus: 'running', runningOwner: { pid: 99999, instance: 'spoofed' } },
+      });
+      expect(created.task.state.runningOwner).toBeUndefined();
+
+      const running = await runtime.updateScheduledTaskState('project-owner', created.task.id, {
+        lastStatus: 'running',
+        lastRunAt: 5000,
+        runningOwner: { pid: 4242, instance: 'linux:boot:123' },
+      });
+      expect(running.task.state.runningOwner).toEqual({ pid: 4242, instance: 'linux:boot:123' });
+
+      // Client upsert cannot overwrite or strip server-owned runningOwner while running.
+      const edited = await runtime.upsertScheduledTask('project-owner', {
+        ...running.task,
+        name: 'owner-check-edited',
+        state: { ...running.task.state, runningOwner: { pid: 1, instance: 'forged' } },
+      });
+      expect(edited.task.state.runningOwner).toEqual({ pid: 4242, instance: 'linux:boot:123' });
+
+      const toggled = await runtime.upsertScheduledTask('project-owner', { ...created.task, enabled: false, state: { lastStatus: 'idle' } });
+      expect(toggled.task).toMatchObject({
+        enabled: false,
+        state: { lastStatus: 'running', lastRunAt: 5000, runningOwner: { pid: 4242, instance: 'linux:boot:123' } },
+      });
+
+      // Transitioning away from running automatically clears runningOwner.
+      const finished = await runtime.updateScheduledTaskState('project-owner', created.task.id, {
+        lastStatus: 'sent',
+      });
+      expect(finished.task.state.runningOwner).toBeUndefined();
+      await runtime.upsertScheduledTask('project-owner', { ...edited.task, name: 'Renamed after completion' });
+      expect(await runtime.listScheduledTasks('project-owner')).toMatchObject([{
+        name: 'Renamed after completion',
+        state: { lastStatus: 'sent', lastRunAt: 5000 },
+      }]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('consumes a claimed once task in the conditional state write and keeps its edited definition and sync intent', async () => {
+    const { runtime, cleanup } = await createRuntime();
+    runtime.configureTaskSyncDevice('device_a');
+    try {
+      const { task } = await runtime.upsertScheduledTask('project-owner', {
+        name: 'Once',
+        enabled: true,
+        schedule: { kind: 'once', date: '2026-01-01', time: '15:00', timezone: 'UTC' },
+        execution: { prompt: 'Run', useDefaults: true },
+      });
+      const due = Date.UTC(2026, 0, 1, 15);
+      const { task: claimed } = await runtime.updateScheduledTaskState('project-owner', task.id, {
+        lastStatus: 'running', lastRunAt: due, lastScheduledFor: due, nextRunAt: due, runningOwner: { pid: 4242, instance: 'dead' },
+      });
+      await runtime.upsertScheduledTask('project-owner', { ...claimed, name: 'Edited while running' });
+      const recover = (pid) => runtime.updateScheduledTaskStateIf('project-owner', task.id,
+        (current) => current.state.runningOwner?.pid === pid,
+        { lastStatus: 'error', lastError: 'Interrupted' }, { consumeOnce: () => true });
+
+      expect((await recover(1)).updated).toBe(false);
+      expect((await runtime.listScheduledTasks('project-owner'))[0].enabled).toBe(true);
+      expect((await recover(4242)).updated).toBe(true);
+      const [stored] = await runtime.listScheduledTasks('project-owner');
+      expect(stored).toMatchObject({
+        name: 'Edited while running', enabled: false, runsOn: 'device_a', syncEnabled: true,
+        state: { lastStatus: 'error', lastScheduledFor: due },
+      });
+      expect(stored.state.runningOwner).toBeUndefined();
+      expect(stored.state.nextRunAt).toBeUndefined();
     } finally {
       await cleanup();
     }

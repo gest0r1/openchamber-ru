@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 
 import { useUIStore } from '@/stores/useUIStore';
+import { DEFAULT_SELECTION_QUICK_REPLIES } from '@/lib/selectionQuickReplies';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { installHookTestDom } from '@/components/session/sidebar/test-utils/testDom';
 import {
@@ -20,41 +21,73 @@ import {
   readAutoSaveSnapshot,
 } from './registry';
 import { STT_PROMPT_MAX_LENGTH, readTranscriptionPrompt, setTranscriptionPrompt } from '@/stores/useTranscriptionPromptStore';
+import { DEFAULT_SESSION_COST_SETTINGS, readSessionCostSettings, useSessionCostSettingsStore } from '@/stores/useSessionCostSettingsStore';
 import { renderSettingsRegistrySnapshot, SETTINGS_REGISTRY_SNAPSHOT_PATHS } from './registry-snapshot';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', '..');
 
 describe('settings registry', () => {
-  test('round-trips custom selection approval text and clearing it without resetting omitted preferences', async () => {
+  test('round-trips selection quick replies and migrates the old approval text', async () => {
     const options = useUIStore.persist.getOptions();
     const original = useUIStore.getState();
     let saved: Parameters<NonNullable<typeof options.storage>['setItem']>[1] = { state: original, version: options.version };
     try {
       useUIStore.persist.setOptions({ storage: { getItem: () => saved, setItem: (_name, value) => { saved = value; }, removeItem: () => undefined } });
-      for (const text of ['  认可此方案 👍  ', '']) {
-        const parsed = parseSettingsDocument(JSON.parse(JSON.stringify({ selectionApprovalText: text })));
-        expect(parsed).toEqual({ selectionApprovalText: text });
+      const lists = [
+        [{ icon: 'thumb-up', prompt: '认可此方案 👍' }, { icon: 'question-mark', prompt: 'What changed?' }],
+        [],
+      ] as const;
+      for (const replies of lists) {
+        const parsed = parseSettingsDocument(JSON.parse(JSON.stringify({ selectionQuickReplies: replies })));
+        expect(parsed).toEqual({ selectionQuickReplies: replies });
         if (!parsed) throw new Error('Expected valid settings');
         applySettingsToStores(parsed);
-        expect(readAutoSaveSnapshot().selectionApprovalText).toBe(text);
+        expect(readAutoSaveSnapshot().selectionQuickReplies).toEqual(replies);
         const persisted = saved;
         useUIStore.persist.setOptions({ storage: { getItem: () => persisted, setItem: () => undefined, removeItem: () => undefined } });
-        useUIStore.getState().setSelectionApprovalText('other');
+        useUIStore.getState().setSelectionQuickReplies([{ icon: 'bug', prompt: 'other' }]);
         await useUIStore.persist.rehydrate();
-        expect(useUIStore.getState().selectionApprovalText).toBe(text);
+        expect(useUIStore.getState().selectionQuickReplies).toEqual(replies);
         useUIStore.persist.setOptions({ storage: { getItem: () => saved, setItem: (_name, value) => { saved = value; }, removeItem: () => undefined } });
       }
-      useUIStore.getState().setSelectionApprovalText('Keep this');
-      applySettingsToStores({});
-      expect(useUIStore.getState().selectionApprovalText).toBe('Keep this');
-      expect(parseSettingsDocument({ selectionApprovalText: null })).toEqual({});
-      expect(parseSettingsDocument({ selectionApprovalText: 42 })).toEqual({});
-      expect(parseSettingsDocument({ selectionApprovalText: 'x'.repeat(1001) })).toEqual({});
+      expect(parseSettingsDocument({ selectionApprovalText: '  Keep this  ' })?.selectionQuickReplies).toEqual([
+        { icon: 'thumb-up', prompt: 'Keep this' },
+      ]);
+      expect(parseSettingsDocument({ selectionApprovalText: 'Keep this', selectionQuickReplies: [] })?.selectionQuickReplies).toEqual([]);
+      expect(parseSettingsDocument({ selectionApprovalText: 'x'.repeat(1500) })?.selectionQuickReplies?.[0].prompt).toHaveLength(1000);
+      expect(parseSettingsDocument({ selectionQuickReplies: [{ icon: 'unknown', prompt: 'x' }, { icon: 'bug', prompt: 42 }] })).toEqual({});
+      expect(parseSettingsDocument({ selectionQuickReplies: 42, selectionApprovalText: '' })).toEqual({ selectionApprovalText: '' });
+      expect(parseSettingsDocument({ selectionQuickReplies: 'thumb-up' })).toEqual({});
+
+      useUIStore.persist.setOptions({
+        storage: {
+          getItem: () => ({ state: { selectionApprovalText: '  Keep this offline  ' }, version: 33 }),
+          setItem: () => undefined,
+          removeItem: () => undefined,
+        },
+      });
+      await useUIStore.persist.rehydrate();
+      expect(useUIStore.getState().selectionQuickReplies).toEqual([{ icon: 'thumb-up', prompt: 'Keep this offline' }]);
     } finally {
       useUIStore.persist.setOptions(options);
       useUIStore.setState(original, true);
     }
   });
+  test('keeps mobile push suppression off until the active server sets it', () => {
+    const original = useUIStore.getState();
+    try {
+      expect(useUIStore.getInitialState().suppressMobilePushWhileDesktopActive).toBe(false);
+      expect(parseSettingsDocument({ suppressMobilePushWhileDesktopActive: 'true' })).toEqual({});
+      applySettingsToStores({ suppressMobilePushWhileDesktopActive: true });
+      expect(readAutoSaveSnapshot().suppressMobilePushWhileDesktopActive).toBe(true);
+      expect(useUIStore.persist.getOptions().partialize?.(useUIStore.getState())).toMatchObject({ suppressMobilePushWhileDesktopActive: true });
+      applySettingsToStores({});
+      expect(readAutoSaveSnapshot().suppressMobilePushWhileDesktopActive).toBe(false);
+    } finally {
+      useUIStore.setState(original, true);
+    }
+  });
+
   test('dictation auto-send is opt-in and adopts only explicit boolean preferences', () => {
     const dom = installHookTestDom();
     window.__zustand_config_store__ = useConfigStore;
@@ -125,6 +158,69 @@ describe('settings registry', () => {
       useUIStore.setState(original, true);
     }
   });
+  test('round-trips attachment save modes and migrates the pasted-image preference', async () => {
+    const options = useUIStore.persist.getOptions();
+    const original = useUIStore.getState();
+    try {
+      expect(useUIStore.getInitialState().attachmentSaveMode).toBe('none');
+      expect(parseSettingsDocument({ attachmentSaveMode: true })).toEqual({});
+      for (const mode of ['none', 'pasted-images', 'all'] as const) {
+        expect(parseSettingsDocument({ attachmentSaveMode: mode, savePastedImagesAsFiles: true }))
+          .toEqual({ attachmentSaveMode: mode });
+        applySettingsToStores({ attachmentSaveMode: mode });
+        expect(readAutoSaveSnapshot().attachmentSaveMode).toBe(mode);
+      }
+      for (const legacy of [true, false]) {
+        const expected = legacy ? 'pasted-images' : 'none';
+        expect(parseSettingsDocument({ savePastedImagesAsFiles: legacy })).toEqual({ attachmentSaveMode: expected });
+        useUIStore.persist.setOptions({
+          storage: {
+            getItem: () => ({ version: 33, state: { savePastedImagesAsFiles: legacy } }),
+            setItem: () => undefined,
+            removeItem: () => undefined,
+          },
+        });
+        await useUIStore.persist.rehydrate();
+        expect(useUIStore.getState().attachmentSaveMode).toBe(expected);
+        expect(useUIStore.getState()).not.toHaveProperty('savePastedImagesAsFiles');
+      }
+    } finally {
+      useUIStore.persist.setOptions(options);
+      useUIStore.setState(original, true);
+    }
+  });
+  test('edge peek stays on by default and a saved false reaches a fresh client and survives a reload', async () => {
+    const options = useUIStore.persist.getOptions();
+    const original = useUIStore.getState();
+    let saved: Parameters<NonNullable<typeof options.storage>['setItem']>[1] = { state: original, version: options.version };
+    try {
+      expect(useUIStore.getInitialState().sidebarEdgePeekEnabled).toBe(true);
+      expect(SETTINGS_REGISTRY.sidebarEdgePeekEnabled.scope).toBe('profile');
+      useUIStore.persist.setOptions({ storage: { getItem: () => saved, setItem: (_name, value) => { saved = value; }, removeItem: () => undefined } });
+      for (const enabled of [false, true]) {
+        const parsed = parseSettingsDocument(JSON.parse(JSON.stringify({ sidebarEdgePeekEnabled: enabled })));
+        expect(parsed).toEqual({ sidebarEdgePeekEnabled: enabled });
+        if (!parsed) throw new Error('Expected valid settings');
+        applySettingsToStores(parsed);
+        expect(useUIStore.getState().sidebarEdgePeekEnabled).toBe(enabled);
+        expect(readAutoSaveSnapshot().sidebarEdgePeekEnabled).toBe(enabled);
+        const persisted = saved;
+        useUIStore.persist.setOptions({ storage: { getItem: () => persisted, setItem: () => undefined, removeItem: () => undefined } });
+        useUIStore.getState().setSidebarEdgePeekEnabled(!enabled);
+        await useUIStore.persist.rehydrate();
+        expect(useUIStore.getState().sidebarEdgePeekEnabled).toBe(enabled);
+        useUIStore.persist.setOptions({ storage: { getItem: () => saved, setItem: (_name, value) => { saved = value; }, removeItem: () => undefined } });
+      }
+      useUIStore.getState().setSidebarEdgePeekEnabled(false);
+      applySettingsToStores({});
+      expect(useUIStore.getState().sidebarEdgePeekEnabled).toBe(false);
+      expect(parseSettingsDocument({ sidebarEdgePeekEnabled: 'false' })).toEqual({});
+    } finally {
+      useUIStore.persist.setOptions(options);
+      useUIStore.setState(original, true);
+    }
+  });
+
   test('round-trips the small model thinking variant', () => {
     expect(parseSettingsDocument({ smallModelVariant: 'high' })).toEqual({ smallModelVariant: 'high' });
     expect(parseSettingsDocument({ smallModelVariant: '' })).toEqual({});
@@ -150,6 +246,22 @@ describe('settings registry', () => {
       expect(parseSettingsDocument({ lastUsedEfforts: { 'anthropic/claude': '' } })).toEqual({});
     } finally {
       useUIStore.setState({ lastUsedEfforts: original });
+    }
+  });
+  test('a saved effort-map clear replaces populated client state, malformed maps leave it alone', () => {
+    const { recentEfforts, lastUsedEfforts } = useUIStore.getState();
+    try {
+      const populated = { recentEfforts: { 'anthropic/claude': ['high'] }, lastUsedEfforts: { 'anthropic/claude': 'high' } };
+      useUIStore.setState(populated);
+      expect(parseSettingsDocument({ recentEfforts: { 'anthropic/claude': [3] }, lastUsedEfforts: { 'anthropic/claude': 3 } })).toEqual({});
+      const parsed = parseSettingsDocument({ recentEfforts: {}, lastUsedEfforts: {} });
+      expect(parsed).toEqual({ recentEfforts: {}, lastUsedEfforts: {} });
+      if (!parsed) throw new Error('Expected valid settings');
+      applySettingsToStores(parsed);
+      expect(useUIStore.getState().recentEfforts).toEqual({});
+      expect(useUIStore.getState().lastUsedEfforts).toEqual({});
+    } finally {
+      useUIStore.setState({ recentEfforts, lastUsedEfforts });
     }
   });
   test('project paths retain absolute Windows roots across parsing and serialization', () => {
@@ -321,15 +433,14 @@ describe('settings registry', () => {
     expect(parseSettingsDocument([])).toBeNull();
   });
 
-  test('reads the removed Sorted chat mode as collapsed activity until the user picks a mode', () => {
-    expect(parseSettingsDocument({ chatRenderMode: 'sorted', activityRenderMode: 'summary' }))
-      .toEqual({ chatRenderMode: 'sorted', activityRenderMode: 'collapsed' });
-    expect(parseSettingsDocument({ chatRenderMode: 'sorted' }))
-      .toEqual({ chatRenderMode: 'sorted', activityRenderMode: 'collapsed' });
-    // Picking a mode in Settings writes chatRenderMode 'live' along with it.
-    expect(parseSettingsDocument({ chatRenderMode: 'live', activityRenderMode: 'summary' }))
-      .toEqual({ chatRenderMode: 'live', activityRenderMode: 'summary' });
-    expect(parseSettingsDocument({ activityRenderMode: 'summary' })).toEqual({ activityRenderMode: 'summary' });
+  test('keeps earlier replies open for a document that still says the removed Show notes mode', () => {
+    expect(parseSettingsDocument({ activityRenderMode: 'text' }))
+      .toEqual({ activityRenderMode: 'text', keepEarlierReplies: true });
+    expect(parseSettingsDocument({ activityRenderMode: 'text', keepEarlierReplies: false }))
+      .toEqual({ activityRenderMode: 'text', keepEarlierReplies: false });
+    expect(parseSettingsDocument({ activityRenderMode: 'grouped' })).toEqual({ activityRenderMode: 'grouped' });
+    expect(parseSettingsDocument({ chatRenderMode: 'sorted', activityRenderMode: 'text' }))
+      .toEqual({ chatRenderMode: 'sorted', activityRenderMode: 'text' });
   });
 
   test('reads the old Wide chat layout switch as the Full chat width until a width is picked', () => {
@@ -339,15 +450,24 @@ describe('settings registry', () => {
       .toEqual({ wideChatLayoutEnabled: false, chatWidth: 'default' });
     expect(parseSettingsDocument({ wideChatLayoutEnabled: true, chatWidth: 'wider' }))
       .toEqual({ wideChatLayoutEnabled: true, chatWidth: 'wider' });
+    expect(parseSettingsDocument({ chatWidth: 'full' })).toEqual({ chatWidth: 'full' });
     expect(parseSettingsDocument({ chatWidth: 'wide' })).toEqual({});
   });
 
-  test('applies only the fields a snapshot carries and leaves the rest alone', () => {
+  test('an instance field the server omits shows the default, any other omitted field keeps its value', () => {
+    // The server treats a missing tool switch as its default, so a remembered "on" would claim a tool the agent lacks.
+    useUIStore.getState().setAgentMemoryToolEnabled(true);
+    useUIStore.getState().setAgentKnowledgeToolEnabled(false);
     useUIStore.getState().setTerminalShell('fish');
+    useUIStore.getState().setSelectionQuickReplies([{ icon: 'bug', prompt: 'Keep this' }]);
     useUIStore.getState().setShowReasoningTraces(true);
-    applySettingsToStores({ showReasoningTraces: false });
+    applySettingsToStores({ showReasoningTraces: false, terminalShell: 'zsh' });
     expect(useUIStore.getState().showReasoningTraces).toBe(false);
-    expect(useUIStore.getState().terminalShell).toBe('fish');
+    expect(useUIStore.getState().terminalShell).toBe('zsh');
+    expect(useUIStore.getState().agentMemoryToolEnabled).toBe(false);
+    expect(useUIStore.getState().agentKnowledgeToolEnabled).toBe(true);
+    expect(useUIStore.getState().selectionQuickReplies).toEqual([{ icon: 'bug', prompt: 'Keep this' }]);
+    useUIStore.getState().setSelectionQuickReplies([...DEFAULT_SELECTION_QUICK_REPLIES]);
   });
 
   test('persists archived-only retention as an opt-in boolean and enforces its delete action', () => {
@@ -368,7 +488,10 @@ describe('settings registry', () => {
 
     applySettingsToStores({ sessionRetentionOnlyArchived: true, sessionRetentionAction: 'archive' });
     expect(useUIStore.getState().sessionRetentionAction).toBe('delete');
-    applySettingsToStores({ fontSize: 100 });
+    applySettingsToStores({});
+    expect(useUIStore.getState().sessionRetentionOnlyArchived).toBe(false);
+    expect(useUIStore.getState().sessionRetentionAction).toBe('archive');
+    applySettingsToStores({ sessionRetentionOnlyArchived: true, sessionRetentionAction: 'archive' });
     expect(useUIStore.getState().sessionRetentionOnlyArchived).toBe(true);
     applySettingsToStores({ sessionRetentionOnlyArchived: false, sessionRetentionAction: 'archive' });
     expect(useUIStore.getState().sessionRetentionOnlyArchived).toBe(false);
@@ -408,6 +531,17 @@ describe('custom stt endpoint path setting', () => {
   });
 });
 
+describe('stt key provider setting', () => {
+  test('is an instance setting that keeps none as an empty choice and caps the id', () => {
+    expect(SETTINGS_REGISTRY.sttKeyProvider.scope).toBe('instance');
+    expect(parseSettingsDocument({ sttProvider: 'opencode', sttOpencodeModel: ' openai/whisper-1 ' })).toEqual({ sttProvider: 'opencode', sttOpencodeModel: 'openai/whisper-1' });
+    expect(parseSettingsDocument({ sttKeyProvider: ' gateway ' })).toEqual({ sttKeyProvider: 'gateway' });
+    expect(parseSettingsDocument({ sttKeyProvider: '' })).toEqual({ sttKeyProvider: '' });
+    expect(parseSettingsDocument({ sttKeyProvider: 'a'.repeat(257) })).toEqual({});
+    expect(parseSettingsDocument({ sttKeyProvider: 7 })).toEqual({});
+  });
+});
+
 test('the server\'s message search value replaces whatever the client remembered', async () => {
   const { useUIStore } = await import('@/stores/useUIStore');
   const { applySettingsToStores } = await import('./registry');
@@ -417,8 +551,8 @@ test('the server\'s message search value replaces whatever the client remembered
     useUIStore.setState({ messageSearchEnabled: false });
     applySettingsToStores({ messageSearchEnabled: true });
     expect(useUIStore.getState().messageSearchEnabled).toBe(true);
-    // A settings payload without the key (VS Code) leaves the client's value alone.
-    useUIStore.setState({ messageSearchEnabled: false });
+    // A settings payload without the key (VS Code has no message search) shows the default, off.
+    useUIStore.setState({ messageSearchEnabled: true });
     applySettingsToStores({});
     expect(useUIStore.getState().messageSearchEnabled).toBe(false);
   } finally {
@@ -441,5 +575,37 @@ describe('transcription prompt setting', () => {
     applySettingsToStores({});
     expect(readTranscriptionPrompt()).toBe('Español e inglés.\n');
     setTranscriptionPrompt('');
+  });
+});
+
+describe('session cost settings', () => {
+  const pair = (settings: ReturnType<typeof readSessionCostSettings>) => [
+    settings.sessionCostAlertsEnabled, settings.sessionCostWarnThreshold, settings.sessionCostCriticalThreshold,
+  ];
+
+  test('takes an amount only while yellow stays below red, defaults filling a missing side', () => {
+    expect(parseSettingsDocument({ sessionCostWarnThreshold: 30, sessionCostCriticalThreshold: 60 }))
+      .toEqual({ sessionCostWarnThreshold: 30, sessionCostCriticalThreshold: 60 });
+    expect(parseSettingsDocument({ sessionCostWarnThreshold: 30, sessionCostCriticalThreshold: 30 })).toEqual({});
+    expect(parseSettingsDocument({ sessionCostWarnThreshold: 25 })).toEqual({});
+    expect(parseSettingsDocument({ sessionCostCriticalThreshold: 40 })).toEqual({ sessionCostCriticalThreshold: 40 });
+  });
+
+  test('belong to the host they were read from, so a host without saved values stays off', () => {
+    expect(AUTO_SAVE_KEYS).not.toContain('sessionCostAlertsEnabled');
+    const hostA = { sessionCostAlertsEnabled: true, sessionCostWarnThreshold: 30, sessionCostCriticalThreshold: 60 };
+    applySettingsToStores(hostA);
+    expect(pair(readSessionCostSettings())).toEqual([true, 30, 60]);
+
+    // The live copy now belongs to another host than the one this client talks to.
+    useSessionCostSettingsStore.setState({ runtimeKey: 'host-a' });
+    applySettingsToStores(parseSettingsDocument({}) ?? {});
+    expect(pair(readSessionCostSettings())).toEqual([false, 5, 20]);
+    applySettingsToStores({ sessionCostCriticalThreshold: 40 });
+    expect(pair(readSessionCostSettings())).toEqual([false, 5, 40]);
+
+    applySettingsToStores(hostA);
+    expect(pair(readSessionCostSettings())).toEqual([true, 30, 60]);
+    useSessionCostSettingsStore.setState({ ...DEFAULT_SESSION_COST_SETTINGS, runtimeKey: null });
   });
 });

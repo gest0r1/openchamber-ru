@@ -75,4 +75,19 @@ export const updateCheckErrorsI18n = {
     'updateDialog.error.checkOffline': 'אין גישה ל-GitHub לבדיקת עדכונים. יש לבדוק את החיבור לאינטרנט ולנסות שוב.',
     'updateDialog.error.checkFailed': 'לא ניתן לבדוק עדכונים: {detail}',
   },
+  it: {
+    'updateDialog.error.checkServerError': 'GitHub non ha inviato i file di aggiornamento (HTTP {status}). Il problema è dalla parte di GitHub; riprova tra qualche minuto.',
+    'updateDialog.error.checkOffline': 'Impossibile raggiungere GitHub per controllare gli aggiornamenti. Verifica la connessione internet e riprova.',
+    'updateDialog.error.checkFailed': 'Impossibile controllare gli aggiornamenti: {detail}',
+  },
+  gl: {
+    "updateDialog.error.checkServerError": "GitHub non entregou os ficheiros da actualización (HTTP {status}). O problema está en GitHub; volve comprobalo nuns minutos.",
+    "updateDialog.error.checkOffline": "Non se puido conectar con GitHub para buscar actualizacións. Revisa a túa conexión a internet e téntao de novo.",
+    "updateDialog.error.checkFailed": "Non se puideron buscar actualizacións: {detail}",
+  },
+  ru: {
+    'updateDialog.error.checkServerError': "GitHub не передал файлы обновления (HTTP {status}). Проблема на стороне GitHub. Проверьте снова через несколько минут.",
+    'updateDialog.error.checkOffline': "Не удалось связаться с GitHub для проверки обновлений. Проверьте интернет и повторите.",
+    'updateDialog.error.checkFailed': "Не удалось проверить обновления: {detail}",
+  },
 } as const;

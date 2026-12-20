@@ -5,8 +5,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { prepareGuestGitCheckout, validateGuestGitTree } from './root-guest-checkout.js';
 
-const fixture = async (run) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-git-boundary-'));
+const fixture = async (run, parent = os.tmpdir()) => {
+  const root = await fs.mkdtemp(path.join(parent, 'oc-git-boundary-'));
   try { await run(root); } finally { await fs.rm(root, { recursive: true, force: true }); }
 };
 
@@ -69,7 +69,8 @@ describe('P1 root extension checkout safety', () => {
     if (process.getuid?.() !== 0) return;
     const nobodyUid = Number(spawnSync('id', ['-u', 'nobody'], { encoding: 'utf8' }).stdout.trim());
     const nobodyGid = Number(spawnSync('id', ['-g', 'nobody'], { encoding: 'utf8' }).stdout.trim());
-    if (!Number.isInteger(nobodyUid) || nobodyUid <= 0 || !Number.isInteger(nobodyGid) || nobodyGid <= 0) return;
+    expect(nobodyUid).toBeGreaterThan(0);
+    expect(nobodyGid).toBeGreaterThan(0);
     const old = {
       mode: process.env.OPENCHAMBER_ROOT_MODE,
       marker: process.env.OPENCHAMBER_CHILD_BOUNDARY_ACTIVE,
@@ -86,16 +87,24 @@ describe('P1 root extension checkout safety', () => {
       const dest = path.join(root, 'root-package');
       await fs.mkdir(source);
       await fs.writeFile(path.join(source, 'package.json'), JSON.stringify({ name: 'test' }));
+      // Local clones enforce repository ownership. Keep the fixture on the
+      // same side of the UID boundary as Git, including the initial commit.
+      await fs.chown(path.join(source, 'package.json'), nobodyUid, nobodyGid);
+      await fs.chown(source, nobodyUid, nobodyGid);
+      const gitOptions = {
+        cwd: root, uid: nobodyUid, gid: nobodyGid, encoding: 'utf8',
+        env: { PATH: process.env.PATH || '/usr/bin:/bin', HOME: root, GIT_TERMINAL_PROMPT: '0' },
+      };
       for (const args of [['init', '--quiet', source], ['-C', source, 'add', 'package.json'], ['-C', source, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '--quiet', '-m', 'initial']]) {
-        const git = spawnSync('git', args, { encoding: 'utf8' });
-        expect(git.status).toBe(0);
+        const git = spawnSync('git', args, gitOptions);
+        expect(git.status, git.stderr).toBe(0);
       }
       const result = await prepareGuestGitCheckout(dest, async (checkout) => {
         const git = spawnSync('git', ['clone', '--quiet', '--no-hardlinks', '--', source, checkout], {
-          cwd: path.dirname(checkout), uid: nobodyUid, gid: nobodyGid, encoding: 'utf8',
-          env: { PATH: process.env.PATH || '/usr/bin:/bin', HOME: '/tmp', GIT_TERMINAL_PROMPT: '0' },
+          ...gitOptions, cwd: path.dirname(checkout),
         });
-        expect(git.status).toBe(0);
+        expect(git.status, git.stderr).toBe(0);
+        expect((await fs.lstat(checkout)).uid).toBe(nobodyUid);
         return { ok: true, root: checkout };
       });
       expect(result.ok).toBe(true);
@@ -112,5 +121,7 @@ describe('P1 root extension checkout safety', () => {
         else process.env[name] = value;
       }
     }
-  }));
+  // Vitest's private TMPDIR cannot be traversed by nobody. Only this
+  // disposable fixture needs a parent shared across UIDs.
+  }, process.getuid?.() === 0 ? '/tmp' : os.tmpdir()));
 });

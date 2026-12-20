@@ -30,6 +30,7 @@ function runtimeInput(path) {
     path.startsWith('packages/web/')
     || path.startsWith('packages/ui/')
     || path.startsWith('packages/sdk/')
+    || path.startsWith('packages/account-core/')
     || path.startsWith('packages/extensions/')
   ) {
     return !testOnly(path);

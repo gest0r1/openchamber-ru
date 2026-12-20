@@ -6,9 +6,9 @@ This package owns the native shell: windows, menus, deep links, native notificat
 
 ## How It Runs
 
-Desktop starts the OpenChamber web server in the same Electron main process. There is no separate sidecar subprocess for the OpenChamber server.
+Packaged builds run the OpenChamber web server as its own long-lived process, started by main from the app's own executable and reached over a per-profile control channel; it keeps working after the app quits unless the user turns that off. The AppImage and development builds run the server in the Electron main process instead. Its contract is in [server-service/DOCUMENTATION.md](server-service/DOCUMENTATION.md).
 
-`main.mjs` imports `@openchamber/web/server/index.js` and calls `startWebUiServer()`. The Electron window then loads the UI from the local server in development, or from packaged `resources/web-dist` assets in packaged builds.
+Either way the server is `startWebUiServer()` from `@openchamber/web/server/index.js`: the service process calls it, or `main.mjs` does when the server stays in main. The Electron window then loads the UI from the local server in development, or from packaged `resources/web-dist` assets in packaged builds.
 
 Electron loads `entry.mjs`, not `main.mjs`. Electron holds `ready` until the
 entry module's import graph has evaluated, and importing the server module
@@ -28,7 +28,18 @@ window options live in `early-startup.mjs` so the early window and any later
 main window are built from one definition; both bundles import that module at
 runtime rather than inlining it, or the handoff would see two copies.
 Window state is saved only while the main window is not minimized, so transient
-minimized bounds cannot replace the last normal size or maximized state.
+minimized bounds cannot replace the last normal size or maximized state. A
+maximized or fullscreen window saves the windowed size it had before, so
+un-maximizing after a restart returns to that size instead of the work area.
+State written by an older build while maximized or fullscreen holds only the
+maximized work-area or fullscreen display size and no `boundsSource`, so startup
+ignores that size once and opens the window at its default windowed size on the
+same display, picked by the saved rectangle; the next save records the windowed
+size again. On macOS Electron's `getNormalBounds()` keeps the frame from the
+app's last own resize, so a user resize followed by the green button or a
+title-bar zoom would report the older size; the windowed rectangle last read
+from the window wins there. Quit waits for a geometry write already started,
+including one from a window that has closed, before the process exits.
 
 Linux startup enables Chromium's speech-dispatcher backend before `ready` for
 Browser read-aloud. It uses the host's `libspeechd` and speech-dispatcher service
@@ -40,7 +51,8 @@ proceeds asynchronously, so shell startup files run while the window comes up.
 Startup callers share one probe and await its result before reading
 shell-provided server flags or importing the backend. The probe tries
 interactive login, then login-only on failure, with a five-second timeout per
-attempt. Text that shell startup files print to stdout before the environment
+attempt; a background job started by a startup file keeps running and does not
+hold the probe. Text that shell startup files print to stdout before the environment
 is discarded, so a banner never fuses with the first variable. Failure
 preserves the inherited process environment. Confirmed quit cancels an
 in-flight probe and waits for its process to exit.
@@ -60,14 +72,43 @@ direct child of that root, nothing is removed.
 
 On a plain local launch with packaged UI (no `OPENCHAMBER_SERVER_URL`, no
 remote or SSH default instance, local server not skipped) main navigates the
-splash to the application as soon as the login-shell probe has resolved,
-before the local server is imported, and the renderer parses, fetches and
-compiles the application while the server starts. The runtime values the
-application needs before any request (local origin, API base, client token,
-request headers) do not exist yet, so that document ends with a parser-blocking
-`<script src="/__runtime-config.js">`; main answers it once `activateMainWindow`
-has the resolved runtime (`packaged-runtime-config.mjs`). Module scripts run only
-after parsing ends, so no application code runs before the values are set.
+splash to the application at once, before the login-shell probe and before the
+local server is imported. The document ends with a parser-blocking
+`<script src="/__runtime-config.js">`, held until main has the runtime values
+(`packaged-runtime-config.mjs`). Main predicts them instead of waiting for the
+server (`local-runtime-preflight.mjs`): the port the server will take (the
+stored port if free, else the default), the boot outcome, and the window's
+local client token, which main issues itself. It releases the script with
+those values, so the application runs and paints its cached state while the
+server starts. Until `activateMainWindow` has the resolved runtime, a
+`webRequest` hold keeps every request to the predicted origin pending, so the
+application sees a slow server, not a refused connection. When the server
+took the predicted address the hold lets the requests through, even when the
+window reloads for another reason (a different boot outcome). When it did not
+(the port was taken in between, the server was skipped), the hold cancels them
+and keeps cancelling every later request to that origin until the reload has
+replaced the document, so the token never reaches whatever answers there, not
+even from the old document; then the hold comes off, and the address is free for
+anything the user connects to later. When the resolved runtime differs from the
+prediction at all, main reloads the window with the resolved values. The boot
+outcome rides in the same answer only for the main window during startup, so
+the application never waits for the copy the init script sets at `dom-ready`;
+other windows and later loads keep getting it there. Module scripts run only after parsing ends, so no application code runs
+before the values are set.
+
+Main serves every packaged document and chunk through the `openchamber-ui:`
+protocol, so while it evaluates the server's module graph (about 250 ms) the
+window waits for each chunk. On that plain local launch main therefore imports
+the server only once the window reports its first content: the restored
+session's cached transcript has been put on screen, or there was none to put
+(`__OPENCHAMBER_STARTUP_CONTENT_READY__`, sent once from
+`seedTranscriptFromCache`). A window that restores no session sends nothing, so
+the import starts 400 ms after the document loads, and never later than 1.5 s
+into the wait. The window's requests to the server wait in the hold meanwhile,
+so live data arrives about as much later as the transcript arrives sooner. The
+web build also preloads the transcript renderer's static imports on that scheme
+(`vite-preload-app-graph.ts`), so the transcript does not fetch them one lazy
+chunk after another.
 The entry loads the application with a dynamic import, which the document's
 own preload list does not follow, so the web build adds the application's
 chunks to a preload list that applies on this scheme only
@@ -131,10 +172,15 @@ PDF iframes also start with an opaque origin under the packaged UI protocol. The
 
 The preload bridge exposes desktop-only APIs to the web UI through `window.__OPENCHAMBER_DESKTOP__`. Privileged commands are checked in `main.mjs`, not only in the UI.
 
-Confirmed chat application links use the local-page-gated `desktop_open_external_url`
-command and the OS protocol handler. `external-url-policy.mjs` validates schemes
-again in main, with the same exclusions as the shared UI classifier. Native
-opening failures do not fall back to a browser window for application links.
+Confirmed chat application links and mail links clicked in chat use the local-page-gated
+`desktop_open_external_url` command and the OS protocol handler. Preload exposes
+`openExternal` only on local pages, so remote-served pages cannot reach it.
+`external-url-policy.mjs` validates schemes again in main, with the same exclusions
+as the shared UI classifier, and admits `mailto:` only with RFC 6068 compose headers.
+Native opening failures do not fall back to a browser window for application or mail links.
+Automatic popup and navigation fallbacks in main and Mini Chat windows
+(`window-navigation-guards.mjs`) open only normalized `http:` and `https:` URLs
+externally; every other scheme is refused without calling `shell.openExternal`.
 
 Native menu actions reach the renderer as one DOM event per click. Main must not also send them over IPC: preload turns every IPC emit into a call to its bridge listeners and a DOM event, so the action would run again. Update-check notifications go over IPC only, for the same reason.
 
@@ -146,10 +192,18 @@ identify app documents because DevTools can have no `hostWebContents`.
 
 Native Copy link uses `context-menu-clipboard.mjs` to write URL text and bookmark
 metadata together through Electron's `ClipboardItem` API. `electron-context-menu`
-4.1.2 still uses the old object-shaped clipboard write. Inside its `prepend` hook,
+5.1.0 writes the same item but shows an error dialog when the write fails. Inside its `prepend` hook,
 `defaultActions.copyLink()` returns the existing item, so replacing that item's
 handler preserves menu order, visibility and live translations. Copy failures are
-logged without clipboard data.
+logged without clipboard data. `showFileUrlItems` keeps Copy Link on `file://`
+links, which the library hides by default since 5.0.
+
+Save Image As downloads through `electron-dl`, which since 5.0 resumes an
+interrupted download whenever Chromium reports it resumable. A server that
+answers the image with an error is asked again on every resume, thousands of
+times a second, until the app quits. `download-interrupt.mjs` cancels a download
+as soon as it is interrupted. With 4.x nothing resumed it either: the download
+stayed interrupted.
 
 Linux exposes a second clipboard, PRIMARY, that the web Clipboard API cannot
 reach. The local-page preload bridge publishes `clipboard.selection` only on
@@ -158,8 +212,12 @@ paste. Both commands stay out of `COMMANDS_SAFE_FOR_REMOTE`; remote pages never
 receive the bridge.
 
 `scripts/smoke-context-menu.mjs`, run with Electron on an isolated display and
-clipboard, checks the real dependency's menu identity, translations and native
-clipboard writes. On Linux, run it inside a disposable container with its own Xvfb
+clipboard, checks the real dependency's menu identity, translations, native
+clipboard writes, Paste and Match Style (a formatted clipboard pasted as plain
+text into a textarea and a contenteditable element) and Save Image As: a window
+reloaded before the image arrives still saves it without a main-process error,
+and an image server that answers
+500 is asked once. On Linux, run it inside a disposable container with its own Xvfb
 display; it writes synthetic data to that display's clipboard and selection.
 The fixture clicks the built menu item programmatically. A live right-click,
 menu selection and paste in the app still need a separate interaction check.
@@ -168,6 +226,20 @@ From the repository root inside that disposable container:
 
 ```bash
 xvfb-run -a packages/electron/node_modules/.bin/electron --no-sandbox packages/electron/scripts/smoke-context-menu.mjs
+```
+
+`scripts/smoke-packaged-speech.mjs` checks local speech in a built or installed
+app: it speaks a sentence with Kokoro and transcribes it with Whisper tiny
+through the app's own speech worker, downloading both models into the given
+folder on first use. Run it with the packaged executable so the worker forks
+the app's runtime; the optional last argument fails the run when the app runs
+as another architecture, as an x64 build under Windows on ARM emulation would.
+The desktop smoke workflow runs it on Windows x64 and on a Windows on ARM
+runner.
+
+```bash
+ELECTRON_RUN_AS_NODE=1 /Applications/OpenChamber.app/Contents/MacOS/OpenChamber \
+  packages/electron/scripts/smoke-packaged-speech.mjs /Applications/OpenChamber.app/Contents/Resources "$(mktemp -d)" arm64
 ```
 
 The local diagnostics IPC combines the desktop log with the SSH manager's in-memory history. `main.mjs` classifies SSH messages in the native process before returning them; host names, stderr and other raw SSH output never cross to the renderer. Remote SSH files are not read.
@@ -207,6 +279,7 @@ IPC results if its endpoint changes while the read is pending.
 | `entry.mjs` | What Electron loads: pre-`ready` configuration, single-instance lock, the first window, then a dynamic import of `main.mjs` |
 | `compile-cache.mjs` | Node's V8 code cache for the packaged main process: enabling it under userData, keeping it out of child environments, flushing and pruning after startup |
 | `packaged-runtime-config.mjs` | Runtime values for packaged application documents: the script that asks main for them, the check on the asking frame, and the blocking script and gate used while the first navigation runs ahead of the local server |
+| `local-runtime-preflight.mjs` | What the first window gets before the local server starts: the predicted server port (shared with the server's own port choice), the local client token main issues, and the `webRequest` hold on the predicted origin that lets requests through or cancels them once the server's real address is known |
 | `early-startup.mjs` | Settings and window-state reading, splash markup, main-window options, the early window handoff and buffered app events; shared by both bundles. Its window icon in an unpackaged Windows run is `dev-icon.ico`, the Windows icon behind construction tape (source `resources/icons/dev-icon-win.svg`), so the taskbar tells a dev copy apart; Linux keeps the usual icon, because GNOME takes the dock icon from the installed app's `.desktop` entry |
 | `main.mjs` | Electron main process, app lifecycle, windows, menus, deep links, native IPC handlers, updates, local server startup |
 | `electron-host-probe.mjs` | Chromium direct-host probes, identity checks, attempt deadlines, and response cleanup |
@@ -214,12 +287,14 @@ IPC results if its endpoint changes while the read is pending.
 | `startup-url-selection.mjs` | Pure bundled/HMR startup probe and loopback connection-limit policy |
 | `app-cache.mjs` | Help > Clear Cache: drops the HTTP cache only, keeps site storage (device settings, pinned sessions, login cookies), reloads windows |
 | `session-link-gate.mjs` | Whether the main window's current document listens for session links: it does once it asks for its pending links, or after a fallback delay for a remote page that never asks. Until then links wait in the queue |
-| `pairing-deep-link.mjs` | Validates an `openchamber://connect` pairing link for the confirmation prompt. After the user confirms, the main window's renderer redeems it (`desktop_take_pending_host_actions`) with the same code as Import Link, so relay-only links pair over the E2EE tunnel. `openchamber://host/<id>` for a host with a relay leg goes through the same queue |
+| `pairing-deep-link.mjs` | Validates an `openchamber://connect` pairing link for the confirmation prompt. A link with request headers is checked by the renderer's own rules (`packages/ui/src/lib/pairingHeaders.ts`), so the prompt names exactly the origin and headers that will be installed, values masked, in the app's language. After the user confirms, the main window's renderer redeems it (`desktop_take_pending_host_actions`) with the same code as Import Link, so relay-only links pair over the E2EE tunnel. `openchamber://host/<id>` for a host with a relay leg goes through the same queue |
 | `remote-page-policy.mjs` | What remote-safe IPC accepts from and returns to another server's page: the commands remote pages may invoke, splash colour parsing, tray locale codes, host list without credentials |
+| `file-download-sink.mjs` | Local-page streaming save sink for desktop file downloads: `dialog.showSaveDialog`, backpressured sibling `.part` writes, atomic commit, and navigation/quit cleanup |
 | `shell-environment.mjs` | Asynchronous login-shell environment discovery and shared one-shot probe |
 | `windows-app-discovery.mjs` | Windows "Open in": which apps are installed, their icons, and launch candidates. Every `where.exe` and PowerShell lookup is awaited, because a synchronous spawn per candidate froze the window for the whole scan |
 | `linux-app-discovery.mjs` | Linux "Open in": installed FreeDesktop entries, their icons, launch candidates and the chain that runs them. The generic "Terminal" id tries `xdg-terminal-exec` first with `--dir=<path>`, the only spelling the reference implementation parses. The binary runs only after its file, or the file a packaged launcher forwards to, shows support for `--dir=`, and `--print-id` runs bounded only where that file lists it, because older versions ignore that flag and `--help` and open a terminal. Explicit apps reach it only after their own entry fails. Every terminal candidate starts in the project directory; entries get it as an argument through `%f`/`%F` or a known working-directory option. A single-instance terminal without either opens in its own directory. A candidate that exits non-zero within 1 second counts as failed and the chain moves on (#6092) |
-| `preload.mjs` | Safe bridge from the rendered UI to Electron IPC |
+| `preload.cjs` | Safe bridge from the rendered UI to Electron IPC |
+| `remote-hosts-policy.mjs` | The policy's `remoteMachines` for the desktop's own windows: while it is off, main opens no window, probe, login, update or SSH tunnel to a saved machine, reads the saved default as this computer without rewriting it, shows the policy instead of the connect prompt, and returns every window that reaches another machine (in the page too, reported through its runtime key) to this computer. The policy is watched, so turning it off mid-session sends open windows home and stops SSH tunnels. `OPENCHAMBER_SERVER_URL` at another machine is refused the same way: the app opens on its own server and says why once, and without a local server it shows the policy and quits; an address of this computer stays allowed |
 | `ssh-manager.mjs` | SSH host import, connection lifecycle, tunnel/port forwarding helpers |
 | `startup-ssh.mjs` | Opening the default SSH instance's tunnel during startup, bounded, with teardown so a failed attempt boots Local (`sshStartupFallbackHostId` in the boot outcome) |
 | `dev-dock-identity.mjs` | Unpackaged macOS runs only: the dev icon, the app icon behind construction tape, in the Dock and the issue or PR number from the checked-out branch on its badge, so copies from several worktrees can be told apart. On a numbered branch the number keeps the badge over the unread-chats count; without a number the count works as in the packaged app |
@@ -310,7 +385,7 @@ bun run lint:electron
 
 `electron:dev:bundled` builds and uses packaged web assets instead of the HMR server. Use it when testing behavior closer to a packaged app.
 
-Both dev variants run the staged OpenCode server from `resources/opencode-server` (the one `prepare:opencode-server` stages and packaged builds ship), not the `opencode` on PATH. `electron-dev.mjs` passes the directory to the backend as `OPENCHAMBER_BUNDLED_OPENCODE_SERVER_DIR`; the HMR backend runs it on the machine's Node. When it is missing, the launcher warns and falls back to PATH.
+Both dev variants run the staged OpenCode server from `resources/opencode-server` (the one `prepare:opencode-server` stages and packaged builds ship), not the `opencode` on PATH. `electron-dev.mjs` passes the directory to the backend as `OPENCHAMBER_BUNDLED_OPENCODE_SERVER_DIR`; the HMR backend runs it on the machine's Node. A staged bundle from an older OpenChamber build recipe is rejected with the command to restage it. When the bundle is missing, the launcher warns and falls back to PATH.
 
 ## Packaging
 
@@ -365,8 +440,8 @@ Making terminals and OpenCode their own responsible process (a private `responsi
 
 `.github/workflows/windows-signed-build.yml` builds and signs the Windows app; the signing policy, organization and project are the `env` block at its top. Two workflows call it: the desktop smoke workflow (`sign_windows` input) and `release-windows.yml`, run from a release tag. Releases still come unsigned from `release.yml` until the SignPath Foundation certificate is issued; then `release.yml` stops building Windows and publishing, and `release-windows.yml` adds the signed files to the draft and publishes it. `scripts/windows-signpath.mjs` drives the build in two passes, each followed by one signing request that holds both architectures, so a build needs two approvals in SignPath:
 
-1. `build-app` builds the app and stages `OpenChamber.exe` and the NSIS uninstaller. The request uses the `windows-app` artifact configuration.
-2. `build-installer` puts the signed `OpenChamber.exe` into the same unpacked app and builds the installer from it (`--prepackaged`), with the signed uninstaller in place. The request uses `windows-installer`.
+1. `build-app` builds the app and stages `OpenChamber.exe`, the NSIS uninstaller and the notification helper `openchamber-notifier.exe` (`resources/notifier/`, built by `build:notifier`). The request uses the `windows-app` artifact configuration, which has to list all three in both the `windows-app-x64` and `windows-app-arm64` folders; a file it leaves out comes back unsigned, and `build-installer` stops on it.
+2. `build-installer` puts the signed `OpenChamber.exe` and notifier into the same unpacked app and builds the installer from it (`--prepackaged`), with the signed uninstaller in place. The request uses `windows-installer`.
 3. `finalize` regenerates the blockmap and `latest.yml`, which electron-builder computed from the unsigned installer.
 
 Only those executables are ours. Electron's DLLs, `elevate.exe`, the bundled OpenCode server's native files, ripgrep and node-pty's binaries come from upstream projects, and SignPath Foundation's terms forbid signing them with our certificate; they ship unsigned inside the signed installer.
@@ -384,6 +459,20 @@ SignPath refuses a signing request from a run where any job ran on a runner othe
 electron-builder compiles the uninstaller and embeds it in the installer within one NSIS step, and SignPath signs only files a workflow step uploads. The `win.signtoolOptions.sign` hook is the one point between those two: in the first pass it copies the uninstaller out, in the second it replaces the freshly compiled uninstaller with the signed copy. Both come from the same NSIS script and version.
 
 ## Platform Notes
+
+The main and detached context windows use native sidebar vibrancy on macOS
+and Acrylic on Windows 11 22H2 or newer. The sidebar, header and gaps between
+panels show the blurred desktop through a theme tint. The chat and panels keep
+their canvas fill. Turning off transparency in system settings makes the tint
+opaque.
+
+Linux frameless windows can opt into a native alpha channel with
+`OPENCHAMBER_TRANSPARENT_WINDOW=1` at launch. Themes then control background
+alpha through the alpha of their surface colours. The early window,
+additional app windows and Mini Chat share the same eligibility check.
+Preload exposes `transparentWindow` as a read-only window capability. An unset
+variable, any other value or a native Linux title bar keeps Linux windows
+opaque. There is no whole-window opacity adjustment.
 
 macOS packaging needs Xcode/build tools for notarized builds and icon asset compilation.
 
@@ -409,7 +498,7 @@ The AppImage launcher also prepends its own directories to `PATH`, `LD_LIBRARY_P
 
 Linux updates are supported when the packaged app runs from a writable AppImage or from an installed `.deb` or `.rpm`. electron-updater picks its installer from `resources/package-type`, which electron-builder writes into the packages: the AppImage is replaced in place by electron-updater. A package is downloaded by electron-updater but installed by `linux-package-install.mjs`: one `pkexec` call running `apt install` for a `.deb`, or the first of `zypper`/`dnf`/`yum`/`rpm` for an `.rpm`, so the system asks for the administrator password once. It runs asynchronously because electron-updater's installers use `spawnSync`, which freezes every window through the prompt and the install, and because its dpkg path retries a cancelled `dpkg -i` with `apt-get install -f`, a second prompt. Package installs relaunch through `linux-relaunch.mjs` instead of `app.relaunch()`: Chromium starts the relaunched process with `no_new_privs`, which every later `pkexec` refuses ("must be setuid root"), so the next update would fail without a prompt. A failed install after the backend stopped, a cancelled prompt included, relaunches the current version on every platform. Update checks, downloads, and installation report an actionable error when neither an AppImage nor a package type is found, or the AppImage is invalid or read-only; a missing release feed (`latest-linux.yml` 404 before the first Linux publish) is treated as “no update available”. Authenticated Web clients connected to the embedded Desktop Host use this same `electron-updater` check, download, and restart flow rather than a package-manager command, except on a `.deb` or `.rpm` host: its password prompt would appear only on the host's screen while its server is down, so the check reports `installBlocked: 'desktop-host'` and the install route refuses with 409, and clients tell the user to update on that computer. Release builds keep `latest-linux.yml` (x64) and `latest-linux-arm64.yml` separate; each lists that architecture's AppImage, `.deb` and `.rpm`, each updater takes the file of its own format, and `verify-update-manifest.mjs` checks every listed file against its bytes before upload. Linux updates download full files (no `.blockmap` differential channel yet).
 
-`desktop_restart` does not answer the renderer before the install is decided. On the apply-update path it calls `quitAndInstall()` and keeps the IPC call open until the app quits or `autoUpdater` emits `error`, which the platform installers do asynchronously (a rejected code signature, or a Squirrel session disabled by an earlier failure). A failed install rejects the IPC call and rolls back the quit/install flags. A failure before backend shutdown leaves the app running; one after it relaunches the current version, because the in-process server does not restart in place. A Linux package install runs its own async install in place of `quitAndInstall()` and detaches the `error` listener first, so an unrelated update-check error during the password prompt cannot relaunch the app under a running install. A still-running app after the grace period resolves the call. The installer grace period starts after backend cleanup, so a slow terminal shutdown cannot remove the error listener before installation begins.
+`desktop_restart` does not answer the renderer before the install is decided. On the apply-update path, including a countdown that reaches zero, it calls `quitAndInstall()` and keeps the IPC call open until the app quits or `autoUpdater` emits `error`, which the platform installers do asynchronously (a rejected code signature, or a Squirrel session disabled by an earlier failure). A failed install rejects the IPC call and rolls back the quit/install flags. A failure before backend shutdown leaves the app running; one after it relaunches the current version, because the in-process server does not restart in place. A Linux package install runs its own async install in place of `quitAndInstall()` and detaches the `error` listener first, so an unrelated update-check error during the password prompt cannot relaunch the app under a running install. A still-running app after the grace period resolves the call. The installer grace period starts after backend cleanup, so a slow terminal shutdown cannot remove the error listener before installation begins.
 
 ### Updater End-to-End Fixture
 
@@ -500,6 +589,7 @@ The server (`packages/web/server/lib/fs/ripgrep.js`) looks for ripgrep in this o
 |----------|-----|
 | `OPENCHAMBER_ELECTRON_DEV=1` | Marks the runtime as desktop development mode |
 | `OPENCHAMBER_ELECTRON_USE_BUNDLED_UI=1` | Uses staged web assets instead of the HMR dev server |
+| `OPENCHAMBER_DESKTOP_SERVICE` | `1` runs the local OpenChamber server as its own process (`server-service/`) in any build, `0` keeps it in the main process and stops a running one first; unset, packaged builds except the AppImage use the separate process |
 | `OPENCHAMBER_SKIP_LOCAL_SERVER=1` | Skips the in-process local OpenChamber server and uses the configured default remote instance; Desktop imports this from the user's login-shell environment, and packaged/bundled UI remains available for connection recovery. The host switcher then lists no Local entry and names the window's address as the current instance. Every start that skips the server, or opens `OPENCHAMBER_SERVER_URL`, says so in `main.log`, because a launcher that inherits these variables leaves no other trace |
 | `OPENCHAMBER_HMR_UI_PORT` | Preferred Vite UI port for desktop dev, default `5173` |
 | `OPENCHAMBER_HMR_API_PORT` | Preferred API port for desktop dev, default `3901` |
@@ -549,6 +639,20 @@ The server (`packages/web/server/lib/fs/ripgrep.js`) looks for ripgrep in this o
   in the window that shows its instance and raises that window; the
   receiving window is brought forward first only when it already shows the
   same instance, so the local window does not jump in front of a remote one.
+  A pull request notification (`itemUrl`, an http(s) address, and `directory`;
+  main checks the address and opens nothing itself) waits in main
+  (`notification-tracker-item.mjs`), the newest one only and for a minute at
+  most, and main sends the main window `openchamber:tracker-item-waiting`, which
+  carries nothing, unless the window is loading: a page on its way out must not
+  take the click. The listener (`useDesktopTrackerItemClicks`) takes the click
+  with `desktop_take_pending_tracker_item` on that nudge and whenever it mounts,
+  so a click made while the main window is missing, loading, on a startup or
+  recovery screen or remounting its main view opens once a listener is there.
+  A Mini Chat has no Tracker and takes none. A missing main window is opened. The
+  renderer hands a notification of another instance to
+  `desktop_open_host_tracker_item`, which opens it in that instance's window,
+  reusing an open one, the way `desktop_open_host_session` does for sessions;
+  a new window starts on the web route `?item=&itemDir=`.
 - User-confirmed local folder selection. The shared UI supplies the requested directory as the picker `defaultPath`; confirmation is required before filesystem access is retried.
 - Theme-file selection uses the local `~/.vscode/extensions` directory when present.
   The local-page-gated `desktop_pick_theme_file` command returns only the selected
@@ -566,6 +670,11 @@ The server (`packages/web/server/lib/fs/ripgrep.js`) looks for ripgrep in this o
 - Remote dev-server previews use a direct WebSocket tunnel when the instance has an HTTP address. Relay-only instances keep the encrypted relay transport in the renderer and bridge its raw bytes to the browser panel through a local Electron listener.
 - Auto-update checks, downloads, and restart/apply flow.
 - Browser keys and mouse buttons for a page in the browser panel (`browser-panel-navigation.mjs`): Cmd+R (Ctrl+R off macOS) reloads the page, with Shift past the cache, and a mouse's side buttons go back and forward in that page's history. A focused page takes the keyboard before the app's shortcuts and menu, so main reads these on the page's own `before-input-event` and `before-mouse-event`. The toolbar's Cmd+R is handled in the renderer (`BrowserPane.tsx`). Off macOS the View menu's Reload still reloads the whole window when the focus is outside the page.
+- Camera on macOS: the app is signed with the camera entitlement so commands run
+  in its terminals and session shells can get the macOS camera prompt; without it
+  macOS refuses them with no prompt. Pages in the app's own windows (the default
+  session) are still refused the camera; the microphone stays allowed for
+  dictation.
 - The browser panel's own session (`persist:openchamber-browser`): its storage is
   cleared only through the scoped clear-data command, and camera, microphone,
   location, and device-picker requests from pages shown there are denied. A focused
@@ -576,20 +685,34 @@ The server (`packages/web/server/lib/fs/ripgrep.js`) looks for ripgrep in this o
   grants permission requests by default when no handler is set, and the panel
   loads whatever address the user types. Tab favicons are fetched in this
   session too, so icons behind the page's own login resolve and the app's origin
-  never requests anything from a third-party host. Self-signed loopback HTTPS
-  pages may use an untrusted certificate authority; certificate failures for
-  external hosts and all other certificate errors remain blocked. Its cookies
-  and storage are flushed to disk before quitting, because `app.exit()` skips
+  never requests anything from a third-party host. Loopback HTTPS pages still
+  load when the certificate issuer is untrusted. The panel can offer to trust
+  a blocked main page's certificate if Chromium reports an untrusted issuer, a
+  host mismatch, or an invalid date. The prompt is limited to IP addresses. A DNS
+  name never gets one, local names included, because Electron does not say
+  whether a name enforces HSTS; HSTS does not apply to IP addresses (RFC 6797
+  section 8.1.1). Trust applies to main pages with that certificate, host,
+  port, and panel session until OpenChamber quits. Chromium reports only one
+  error, so proceeding can accept other problems with the same certificate. The
+  session's cookies and storage are flushed to disk before quitting, because `app.exit()` skips
   Chromium's own shutdown write and a fresh sign-in would be lost. Electron
   drops session cookies (no expiry) on quit, and many sign-ins live in one, so
   before quitting they are rewritten with an expiry (`browser-panel-cookies.mjs`),
   as Chrome keeps them when it continues where you left off.
-  Pages see a plain Chrome user agent, without the `OpenChamber/` and
-  `Electron/` tokens, because some sites refuse Electron. Google's sign-in
+  Pages see a reduced Chrome user agent (`Chrome/<major>.0.0.0`), without the
+  `OpenChamber/` and `Electron/` tokens, because some sites refuse Electron.
+  Chrome 101+ puts only the major version in the UA string, so the panel does
+  too. Navigation and
+  subresource requests to `https:` and to `localhost`/`127.0.0.1` also send
+  `sec-ch-ua`, `sec-ch-ua-mobile`, and `sec-ch-ua-platform` with a Google
+  Chrome brand, and the session's default `Accept-Language` is the app locale
+  followed by the OS language list so it matches `navigator.languages`; a value
+  the page sets itself is kept. Google's sign-in
   hosts (`accounts.google.com`, `accounts.youtube.com`) are the exception:
   Google rejects an embedded browser that claims to be Chrome ("This browser
   or app may not be secure") and lets one that names Electron through, so
-  requests to those hosts get the `Electron/` token back in their header.
+  requests to those hosts get the `Electron/` token back in their header and
+  no `sec-ch-ua*` headers.
 - `window.open` from a page in that session (`browserPanelWindowOpenTarget`): a
   scripted popup opens as a sandboxed child window of the app window, keeping
   `window.opener`, so a Google, GitHub or SSO sign-in can post its result back;
@@ -600,8 +723,19 @@ The server (`packages/web/server/lib/fs/ripgrep.js`) looks for ripgrep in this o
   it is sent and starts it again itself; later navigations keep that agent. A
   form posted into a new window is not repeated and keeps Electron's agent.
   Chromium reports `window.open(url)` without window features as a new tab, the
-  same as a target=_blank link, so the session's preload (`browser-panel-preload.cjs`, exposes nothing) marks every
-  `window.open` that keeps its opener as a popup. A link aimed at a new tab is
+  same as a target=_blank link; main tells them apart by whether the created
+  page kept `window.opener` (`browser-panel-window-open.mjs`), so a bare
+  `window.open(url)` still opens a popup with its opener while `window.open`
+  stays the native function. The session's preload (`browser-panel-preload.cjs`)
+  exposes nothing; it fills `chrome.app` on `window.chrome`, creating that
+  object in frames where Chromium leaves none, so an iframe has it the same as
+  the top page. A popup that is not a POST
+  and opens while an agent's click, hover, typing or dialog answer runs on
+  the page, or within 5 seconds after that action (`browser-panel-agent-actions.mjs`), becomes a background panel tab
+  owned by the acting session instead, without `window.opener`, so the agent
+  can drive and close it; it keeps the sign-ins of the page that opened it; the user's own key, mouse or touch press on the page ends
+  that window early. The panel tells main which session acts through
+  `desktop_browser_agent_action`. A link aimed at a new tab is
   noopener by default and becomes a panel tab
   (`openchamber:browser-panel-open-tab` to the renderer). The event carries
   Electron's referrer URL and policy for the new tab's first load; a renderer
@@ -625,11 +759,11 @@ geometry after a resize and when the window enters or leaves fullscreen. Native
 fullscreen transitions can change the titlebar insets without changing window
 bounds.
 
-Renderer code should call the desktop bridge exposed by `preload.mjs`. Do not import Electron from shared UI code.
+Renderer code should call the desktop bridge exposed by `preload.cjs`. Do not import Electron from shared UI code.
 
 Add new native capabilities in this order:
 
-1. Add or update the `preload.mjs` bridge only if a new renderer-facing shape is needed.
+1. Add or update the `preload.cjs` bridge only if a new renderer-facing shape is needed.
 2. Add the real command handling in `main.mjs` under `openchamber:invoke`.
 3. Gate privileged commands in main process logic so remote pages cannot access local filesystem or shell capabilities. A command added to `COMMANDS_SAFE_FOR_REMOTE` (`remote-page-policy.mjs`) takes input from, and answers, another server's page: parse what it stores and strip credentials from what it returns (`remote-page-policy.mjs`). Splash colours, for example, end up in the trusted splash page, and `desktop_hosts_get` hands remote pages the host list without tokens or auth headers.
 4. Keep shared UI runtime contracts in `packages/ui` and server/runtime APIs in `packages/web` when the behavior is not inherently native.

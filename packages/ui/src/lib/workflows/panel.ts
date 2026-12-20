@@ -1,44 +1,63 @@
-import { create } from 'zustand';
+import { isVSCodeRuntime } from '@/lib/desktop';
+import { afterDelay } from '@/lib/timing/afterDelay';
+import { useGlobalBlockingRequestsStore } from '@/sync/global-blocking-requests';
+import { useSessionUIStore } from '@/sync/session-ui-store';
+import { panelWorkflowRunOfPage } from './model';
+import { getWorkflowProjectScope } from './project';
 
-import type { ContextPanelMode } from '@/lib/surfaces/modes';
 import { useUIStore } from '@/stores/useUIStore';
-import { selectWorkflowsShown } from '@/lib/workflows/availability';
-import { getWorkflowProjectScope, useWorkflowProjectScope } from './project';
-import { isRunInScope } from './project-scope';
-import { useSavedWorkflows, useSavedWorkflowsStore } from './saved';
-import { useProjectWorkflowRuns, useWorkflowRunsStore } from './store';
+import { selectWorkflowsShown, selectWorkflowsSurfaceAvailable } from '@/lib/workflows/availability';
 
-interface WorkflowPanelState {
-  selectedBySession: Record<string, string>;
-  select: (sessionId: string, runId: string) => void;
-}
+export { beginDraftSubmission, ownsDraftSubmission, useWorkflowDraft, useWorkflowPanelStore, workflowDraftKey, type WorkflowPanelScreen } from './panel-selection';
 
-export const useWorkflowPanelStore = create<WorkflowPanelState>((set) => ({
-  selectedBySession: {},
-  select: (sessionId, runId) => set((state) => ({ selectedBySession: { ...state.selectedBySession, [sessionId]: runId } })),
-}));
-
-type PanelTabs = readonly { mode: ContextPanelMode }[];
-
-export const useWorkflowsSurfaceShown = (tabs: PanelTabs, directory: string | null): boolean => {
-  const available = useUIStore(selectWorkflowsShown);
-  const scope = useWorkflowProjectScope(directory);
-  const runs = useProjectWorkflowRuns(scope);
-  const saved = useSavedWorkflows(scope?.savedDirectory ?? null);
-  return available && (runs.length > 0 || saved.length > 0 || tabs.some((tab) => tab.mode === 'workflows'));
+export const useWorkflowsSurfaceShown = (directory: string | null): boolean => {
+  const available = useUIStore(selectWorkflowsSurfaceAvailable);
+  return available && directory !== null;
 };
 
-export const isWorkflowsSurfaceShown = (tabs: PanelTabs, directory: string | null): boolean => {
-  if (!selectWorkflowsShown(useUIStore.getState())) return false;
-  if (tabs.some((tab) => tab.mode === 'workflows')) return true;
-  const scope = getWorkflowProjectScope(directory);
-  if (!scope) return false;
-  const hasRun = Object.values(useWorkflowRunsStore.getState().bySession)
-    .some((entry) => entry.runs.some((run) => isRunInScope(run.directory, scope)));
-  return hasRun || (useSavedWorkflowsStore.getState().byDirectory[scope.savedDirectory]?.length ?? 0) > 0;
+export const isWorkflowsSurfaceShown = (directory: string | null): boolean => (
+  selectWorkflowsSurfaceAvailable(useUIStore.getState()) && directory !== null
+);
+
+export const openWorkflowRunInPanel = (directory: string, sessionId: string, runId: string): Promise<boolean | 'cancelled'> => (
+  useUIStore.getState().openWorkflowRunInPanel(directory, sessionId, runId, getWorkflowProjectScope(directory)?.savedDirectory ?? directory)
+);
+
+const PANEL_QUESTION_WAIT_MS = 10_000;
+
+export const workflowPanelAvailable = (): boolean => !isVSCodeRuntime() && selectWorkflowsShown(useUIStore.getState());
+
+const panelQuestionRunOf = (sessionId: string): string | null => {
+  for (const page of useGlobalBlockingRequestsStore.getState().bySession.get(sessionId)?.pages ?? []) {
+    const runId = panelWorkflowRunOfPage(page.id);
+    if (runId) return runId;
+  }
+  return null;
 };
 
-export const openWorkflowRunInPanel = (directory: string, sessionId: string, runId: string): void => {
-  useWorkflowPanelStore.getState().select(sessionId, runId);
-  useUIStore.getState().openContextPanelTab(directory, { mode: 'workflows' });
+const openRun = (sessionId: string, directory: string | null, runId: string): void => {
+  const target = directory ?? useSessionUIStore.getState().getDirectoryForSession(sessionId);
+  if (target) void openWorkflowRunInPanel(target, sessionId, runId);
+};
+
+export const revealPanelQuestion = (sessionId: string, directory: string | null): void => {
+  if (!workflowPanelAvailable()) return;
+  const runId = panelQuestionRunOf(sessionId);
+  if (runId) {
+    openRun(sessionId, directory, runId);
+    return;
+  }
+  let cancel = () => {};
+  const unsubscribe = useGlobalBlockingRequestsStore.subscribe(() => {
+    const found = panelQuestionRunOf(sessionId);
+    if (!found) return;
+    unsubscribe();
+    cancel();
+    if (useSessionUIStore.getState().currentSessionId === sessionId) openRun(sessionId, directory, found);
+  });
+  cancel = afterDelay(PANEL_QUESTION_WAIT_MS, unsubscribe);
+};
+
+export const openWorkflowRunFromLink = (sessionId: string, runId: string): void => {
+  if (workflowPanelAvailable()) openRun(sessionId, null, runId);
 };

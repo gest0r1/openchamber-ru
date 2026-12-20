@@ -16,6 +16,7 @@ export interface UseDictationOptions {
 }
 
 export interface UseDictationResult {
+    takeRecording?: (reuse: boolean) => { chunks: readonly string[]; stream?: MediaStream };
     status: DictationStatus;
     isRecording: boolean;
     isProcessing: boolean;
@@ -25,7 +26,7 @@ export interface UseDictationResult {
     error: string | null;
     errorReason: string | null;
     startDictation: () => Promise<void>;
-    confirmDictation: () => Promise<string | null>;
+    confirmDictation: (onAccepted?: () => void) => Promise<string | null>;
     cancelDictation: () => Promise<void>;
     retryFailedDictation: () => Promise<string | null>;
     acceptPartialTranscript: () => string | null;
@@ -41,13 +42,20 @@ export const getDictationStartOptions = (): DictationStartOptions => {
     const state = useConfigStore.getState();
     const language = state.sttLanguage?.trim();
     const correct = state.sttCorrectTranscript ? { correct: true } : {};
+    const prompt = readTranscriptionPrompt().trim();
+    if (state.sttProvider === 'opencode') {
+        const options: DictationStartOptions = { provider: 'opencode', opencode: { model: state.sttOpencodeModel }, ...correct };
+        if (language) options.language = language;
+        if (prompt) options.opencode = { model: state.sttOpencodeModel, prompt };
+        return options;
+    }
     if (state.sttProvider === 'openai-compatible') {
         const openaiCompatible: NonNullable<DictationStartOptions['openaiCompatible']> = {
             baseUrl: state.sttServerUrl,
             model: state.sttModel,
             endpointPath: state.sttEndpointPath || undefined,
+            keyProvider: state.sttKeyProvider,
         };
-        const prompt = readTranscriptionPrompt().trim();
         if (prompt) openaiCompatible.prompt = prompt;
         return {
             provider: 'openai-compatible',
@@ -159,19 +167,6 @@ export function useDictation(options: UseDictationOptions = {}, client: Dictatio
         });
     }, [client, reportError]);
 
-    const audio = useDictationAudioSource({
-        onPcmSegment: (audioData) => {
-            senderRef.current?.enqueueSegment(audioData);
-        },
-        onError: (err) => {
-            onErrorRef.current?.(err);
-        },
-    });
-    const audioStopRef = useRef(audio.stop);
-    useEffect(() => {
-        audioStopRef.current = audio.stop;
-    }, [audio.stop]);
-
     const handleSuccess = useCallback(
         (text: string): string | null => {
             setDuration(0);
@@ -189,6 +184,7 @@ export function useDictation(options: UseDictationOptions = {}, client: Dictatio
 
     const handleFailure = useCallback(
         (failure: unknown) => {
+            senderRef.current?.cancel();
             if (senderRef.current?.hasSegments()) {
                 setStatus('failed');
             } else {
@@ -198,6 +194,25 @@ export function useDictation(options: UseDictationOptions = {}, client: Dictatio
         },
         [reportError],
     );
+
+    const audio = useDictationAudioSource({
+        onPcmSegment: (audioData) => {
+            senderRef.current?.enqueueSegment(audioData);
+            if (senderRef.current?.runtimeChanged && statusRef.current === 'recording' && !actionGateRef.current.confirming) {
+                statusRef.current = 'failed';
+                stopDurationTracking();
+                void audioStopRef.current().catch(() => undefined);
+                handleFailure(new Error('Runtime changed'));
+            }
+        },
+        onError: (err) => {
+            onErrorRef.current?.(err);
+        },
+    });
+    const audioStopRef = useRef<() => Promise<void>>(async () => undefined);
+    useEffect(() => {
+        audioStopRef.current = audio.stop;
+    }, [audio.stop]);
 
     useEffect(() => {
         return client.subscribeStreamError((dictationId, streamError) => {
@@ -210,6 +225,10 @@ export function useDictation(options: UseDictationOptions = {}, client: Dictatio
             }
             if (streamError.reasonCode === 'model_download_in_progress') {
                 reportError(streamError);
+                return;
+            }
+            if (streamError.reasonCode === 'stream_released' && (gate.confirming || statusRef.current === 'recording')) {
+                senderRef.current?.markReleased();
                 return;
             }
             if (gate.confirming) {
@@ -280,15 +299,11 @@ export function useDictation(options: UseDictationOptions = {}, client: Dictatio
 
         setStatus('idle');
         statusRef.current = 'idle';
-        try {
-            senderRef.current?.cancel();
-        } catch {
-            // no-op
-        }
+        const stopped = audio.stop();
         clearStreamingState();
 
         try {
-            await audio.stop();
+            await stopped;
         } catch {
             // Cancelled anyway; mic teardown failures are not user-actionable.
         } finally {
@@ -296,7 +311,7 @@ export function useDictation(options: UseDictationOptions = {}, client: Dictatio
         }
     }, [audio, clearError, clearStreamingState, stopDurationTracking]);
 
-    const confirmDictation = useCallback(async (): Promise<string | null> => {
+    const confirmDictation = useCallback(async (onAccepted?: () => void): Promise<string | null> => {
         const gate = actionGateRef.current;
         if (gate.confirming) {
             return null;
@@ -310,6 +325,7 @@ export function useDictation(options: UseDictationOptions = {}, client: Dictatio
         stopDurationTracking();
 
         try {
+            onAccepted?.();
             await audio.stop();
             setStatus('uploading');
             statusRef.current = 'uploading';
@@ -342,7 +358,7 @@ export function useDictation(options: UseDictationOptions = {}, client: Dictatio
         statusRef.current = 'uploading';
 
         try {
-            senderRef.current.resetStreamForReplay();
+            senderRef.current.cancel();
             const finalSeq = senderRef.current.getFinalSeq();
             const result = await senderRef.current.finish(finalSeq);
             return handleSuccess(result.text);
@@ -365,11 +381,6 @@ export function useDictation(options: UseDictationOptions = {}, client: Dictatio
         setStatus('idle');
         statusRef.current = 'idle';
         clearError();
-        try {
-            senderRef.current?.cancel();
-        } catch {
-            // no-op
-        }
         clearStreamingState();
         if (!text) {
             return null;
@@ -407,11 +418,18 @@ export function useDictation(options: UseDictationOptions = {}, client: Dictatio
         return () => {
             stopDurationTracking();
             void audioStopRef.current().catch(() => undefined);
-            senderRef.current?.cancel();
+            senderRef.current?.clearAll();
         };
     }, [stopDurationTracking]);
 
     return {
+        takeRecording: reuse => {
+            const stream = reuse ? audio.detachStream() : undefined;
+            void audio.stop().catch(() => {});
+            const chunks = senderRef.current?.recordedSegments() ?? [];
+            void cancelDictation();
+            return { chunks, stream };
+        },
         status,
         isRecording: status === 'recording',
         isProcessing: status === 'uploading',

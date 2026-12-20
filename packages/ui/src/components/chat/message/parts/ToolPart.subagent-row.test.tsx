@@ -151,7 +151,7 @@ test('a finished subagent is one row with its duration and an open action, never
   await withHarness(parent, false, async (store, container) => {
     await act(async () => store.setState(childActivity('child')));
     expect(container.textContent).toContain('Update files');
-    expect(container.textContent).toContain('62.0s');
+    expect(container.textContent).toContain('1m 2s');
     // The row names the agent instead of the generic tool name.
     expect(container.textContent).toContain('Explore');
     expect(container.textContent).not.toContain('Agent Task');

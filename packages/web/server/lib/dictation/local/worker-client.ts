@@ -8,6 +8,7 @@ import { applySherpaLoaderEnv } from './sherpa-loader.js';
 import {
   committedPayloadSchema,
   createSessionResultSchema,
+  pronunciationSchema,
   responseHeadSchema,
   synthesizeResultSchema,
   transcriptPayloadSchema,
@@ -24,13 +25,15 @@ interface PendingRequest {
 }
 
 type WorkerInput =
-  | { type: 'tts.synthesize'; modelsDir: string; modelId: string; text: string; speakerId?: number | undefined; speed?: number | undefined }
-  | { type: 'session.create'; sessionId: string; modelsDir: string; modelId: string; language?: unknown }
+  | { type: 'tts.english'; text: string }
+  | { type: 'tts.synthesize'; modelsDir: string; modelId: string; text: string; speakerId?: number | undefined; speed?: number | undefined; pitch?: number | undefined }
+  | ({ type: 'session.create'; sessionId: string } & LocalModelConfig)
   | { type: 'session.append'; sessionId: string; audio: Buffer }
   | { type: 'session.commit' | 'session.clear' | 'session.close'; sessionId: string };
 
 export interface LocalModelConfig {
-  modelsDir: string;
+  vocabulary?: string | undefined;
+  modelDir: string;
   modelId: string;
   language?: unknown;
 }
@@ -85,7 +88,11 @@ export class DictationWorkerClient {
     this.intentionalCloses = new WeakSet();
   }
 
-  async synthesizeSpeech(params: { modelsDir: string; modelId: string; text: string; speakerId?: number | undefined; speed?: number | undefined }) {
+  async pronounceEnglish(text: string) {
+    return pronunciationSchema.parse(await this.sendRequest({ type: 'tts.english', text }));
+  }
+
+  async synthesizeSpeech(params: Omit<Extract<WorkerInput, { type: 'tts.synthesize' }>, 'type'>) {
     const parsed = synthesizeResultSchema.safeParse(await this.sendRequest(
       { type: 'tts.synthesize', ...params },
       { timeoutMs: 120000 },
@@ -100,17 +107,19 @@ export class DictationWorkerClient {
     };
   }
 
-  async createSession({ modelsDir, modelId, language }: LocalModelConfig, emitter: EventEmitter) {
+  async createSession({ modelDir, modelId, language, vocabulary }: LocalModelConfig, emitter: EventEmitter) {
     const sessionId = randomUUID();
-    this.sessionEmitters.set(sessionId, emitter);
     try {
-      const result = await this.sendRequest({
+      const created = this.sendRequest({
         type: 'session.create',
         sessionId,
-        modelsDir,
+        modelDir,
         modelId,
         language,
+        vocabulary,
       });
+      this.sessionEmitters.set(sessionId, emitter);
+      const result = await created;
       return { sessionId, requiredSampleRate: createSessionResultSchema.parse(result)?.requiredSampleRate ?? DEFAULT_LOCAL_SAMPLE_RATE };
     } catch (err) {
       this.sessionEmitters.delete(sessionId);
@@ -120,18 +129,21 @@ export class DictationWorkerClient {
   }
 
   appendSessionAudio(sessionId: string, audio: Buffer) {
+    if (!this.sessionWorker()) return;
     void this.sendRequest({ type: 'session.append', sessionId, audio }, { timeoutMs: 0 }).catch((err) => {
       this.emitSessionError(sessionId, err);
     });
   }
 
   commitSession(sessionId: string) {
+    if (!this.sessionWorker()) return;
     void this.sendRequest({ type: 'session.commit', sessionId }, { timeoutMs: 0 }).catch((err) => {
       this.emitSessionError(sessionId, err);
     });
   }
 
   clearSession(sessionId: string) {
+    if (!this.sessionWorker()) return;
     void this.sendRequest({ type: 'session.clear', sessionId }, { timeoutMs: 0 }).catch((err) => {
       this.emitSessionError(sessionId, err);
     });
@@ -139,7 +151,9 @@ export class DictationWorkerClient {
 
   closeSession(sessionId: string) {
     this.sessionEmitters.delete(sessionId);
-    void this.sendRequest({ type: 'session.close', sessionId }, { timeoutMs: 0 }).catch(() => undefined);
+    if (this.liveWorker()) {
+      void this.sendRequest({ type: 'session.close', sessionId }, { timeoutMs: 0 }).catch(() => undefined);
+    }
     this.scheduleIdleShutdownIfReady();
   }
 
@@ -195,9 +209,22 @@ export class DictationWorkerClient {
     });
   }
 
+  liveWorker() {
+    return this.worker && !this.worker.killed && this.worker.connected ? this.worker : null;
+  }
+
+  sessionWorker() {
+    const live = this.liveWorker();
+    if (!live && this.worker) {
+      this.handleWorkerExit(this.worker, null, null);
+    }
+    return live;
+  }
+
   ensureWorker() {
-    if (this.worker && !this.worker.killed && this.worker.connected) {
-      return this.worker;
+    const live = this.sessionWorker();
+    if (live) {
+      return live;
     }
     const worker = forkDictationWorker();
     this.worker = worker;

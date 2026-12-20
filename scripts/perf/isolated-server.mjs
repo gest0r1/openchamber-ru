@@ -12,11 +12,13 @@
  *
  * Layout under --root: `state/` (HOME and data dir; the server's whole
  * state), `project/` (the directory sessions belong to), and `seed/` (a
- * snapshot of `state/`, restored with --fresh).
+ * snapshot of `state/`, restored with --fresh). --fresh resets only
+ * `state/home` and `state/oc-data`, and only once this tool has marked them
+ * as its own; it refuses a symlinked `state/`.
  */
 
 import { execFileSync, spawn } from "node:child_process"
-import { cpSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { connect } from "node:net"
 import { platform } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
@@ -24,6 +26,8 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import process from "node:process"
 
 import { wait } from "./cdp.mjs"
+import { spawnProfileProcess } from "./profile-process.mjs"
+import { acquireMacHeavyJob } from "../lib/mac-check-coordination.mjs"
 import { AGENT_READ_FILES, agentReadFileContent, fixtureProviderConfig } from "./fixture-provider.mjs"
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..")
@@ -96,6 +100,7 @@ const alive = (pid) => {
 
 /** Stops a process tree this module started: the process group, then any child left. */
 const stopTree = async (child) => {
+  if (child.stopProfile) return child.stopProfile()
   if (!child.pid || child.exitCode !== null) return []
   if (platform() === "win32") {
     try {
@@ -113,9 +118,9 @@ const stopTree = async (child) => {
 }
 
 /** Starts the fixture provider unless one already listens on `port`. */
-export const startFixture = async ({ port, logFile, verifyControl = false, onSpawn }) => {
+export const startFixture = async ({ port, logFile, verifyControl = false, onSpawn, launch = spawn }) => {
   if (await portInUse(port)) return { pid: null, reused: true, stop: async () => undefined }
-  const child = spawn(process.execPath, [FIXTURE_SCRIPT, String(port), ...(verifyControl ? ["--verify-control"] : [])], {
+  const child = launch(process.execPath, [FIXTURE_SCRIPT, String(port), ...(verifyControl ? ["--verify-control"] : [])], {
     detached: true,
     stdio: ["ignore", logFile ? "pipe" : "ignore", logFile ? "pipe" : "ignore"],
     env: isolatedEnv(),
@@ -130,7 +135,7 @@ export const startFixture = async ({ port, logFile, verifyControl = false, onSpa
     await stopTree(child)
     throw new Error(`The fixture provider did not start on port ${port}${logFile ? `; see ${logFile}` : ""}.`)
   }
-  return { pid: child.pid, reused: false, stop: () => stopTree(child) }
+  return { pid: child.targetPid ?? child.pid, reused: false, stop: () => stopTree(child) }
 }
 
 /** The main chunk a build's index.html loads, or null. */
@@ -173,10 +178,72 @@ export const ensureProject = (project) => {
   }
 }
 
-/** Replaces `state` with `seed`, or empties it when there is no seed. */
+const STATE_OWNED_ENTRIES = ["home", "oc-data"]
+// Written into `state` when this tool created its home and data, so a reset
+// can tell them apart from directories that only share their names.
+const STATE_MARKER = ".openchamber-isolated-state"
+
+/** Records that `state`'s home and data belong to this tool. */
+export const markStateOwned = (state) => {
+  mkdirSync(state, { recursive: true })
+  // Removing first replaces a planted link instead of writing through it.
+  rmSync(join(state, STATE_MARKER), { force: true })
+  writeFileSync(join(state, STATE_MARKER), "Home and data created by scripts/perf/isolated-server.mjs; --fresh may reset them.\n")
+}
+
+const lstatOrNull = (path) => {
+  try {
+    return lstatSync(path)
+  } catch (error) {
+    if (error?.code === "ENOENT") return null
+    throw error
+  }
+}
+
+/**
+ * Throws, before anything is deleted, unless resetting `state` can only touch
+ * what this tool created: `state` must be a real directory, and an existing
+ * home or data directory needs the ownership marker.
+ */
+const assertStateResettable = (state) => {
+  const stats = lstatOrNull(state)
+  if (!stats) return
+  if (stats.isSymbolicLink()) {
+    throw new Error(`Refusing to reset ${state}: it is a symbolic link, and the reset would delete inside its target. Point --root at a directory whose state/ is a real directory.`)
+  }
+  if (!stats.isDirectory()) throw new Error(`Refusing to reset ${state}: it is not a directory.`)
+  if (lstatOrNull(join(state, STATE_MARKER))?.isFile()) return
+  const foreign = STATE_OWNED_ENTRIES.map((entry) => join(state, entry)).filter((path) => lstatOrNull(path))
+  if (foreign.length > 0) {
+    throw new Error(`Refusing to reset ${foreign.join(" and ")}: nothing shows this tool created ${foreign.length > 1 ? "them" : "it"}. Remove ${foreign.length > 1 ? "them" : "it"} yourself if the contents can go, or pass another --root.`)
+  }
+}
+
+/**
+ * Empties the isolated home and data, then copies `seed`'s home and data back
+ * over them when there is a seed. Nothing else under `state` or `seed` is
+ * touched. The marker goes with the directories it vouched for and returns
+ * only with ones this tool puts back, so a directory that appears at the same
+ * path later is not taken for the tool's.
+ */
 export const restoreState = (state, seed) => {
-  rmSync(state, { recursive: true, force: true })
-  if (seed && existsSync(seed)) cpSync(seed, state, { recursive: true })
+  assertStateResettable(state)
+  for (const entry of STATE_OWNED_ENTRIES) rmSync(join(state, entry), { recursive: true, force: true })
+  rmSync(join(state, STATE_MARKER), { force: true })
+  if (!seed) return
+  const restored = STATE_OWNED_ENTRIES.filter((entry) => existsSync(join(seed, entry)))
+  if (restored.length === 0) return
+  markStateOwned(state)
+  for (const entry of restored) cpSync(join(seed, entry), join(state, entry), { recursive: true })
+}
+
+/** Replaces `seed` with a copy of `state`'s home and data, and nothing else from `state`. */
+export const snapshotState = (state, seed) => {
+  rmSync(seed, { recursive: true, force: true })
+  mkdirSync(seed, { recursive: true })
+  for (const entry of STATE_OWNED_ENTRIES) {
+    if (existsSync(join(state, entry))) cpSync(join(state, entry), join(seed, entry), { recursive: true })
+  }
 }
 
 /**
@@ -187,12 +254,14 @@ export const restoreState = (state, seed) => {
  * main chunk checked against the build's index.html. `env` adds variables to
  * the server's (and so OpenCode's) environment.
  */
-export const startIsolatedServer = async ({ repo, dist, state, project, port, fixturePort, opencodeBinary = defaultOpencodeBinary(), logFile, env: extraEnv = {} }) => {
+export const startIsolatedServer = async ({ repo, dist, state, project, port, fixturePort, opencodeBinary = defaultOpencodeBinary(), logFile, env: extraEnv = {}, launch = spawn }) => {
   if (await portInUse(port)) throw new Error(`Port ${port} is already in use; stop that server or pass another port.`)
   const built = builtMainChunk(dist)
   if (!built) throw new Error(`${dist}/index.html has no main chunk; build it first.`)
+  const createsState = STATE_OWNED_ENTRIES.every((entry) => !existsSync(join(state, entry)))
   mkdirSync(join(state, "home"), { recursive: true })
   mkdirSync(join(state, "oc-data"), { recursive: true })
+  if (createsState) markStateOwned(state)
   if (project) {
     ensureProject(project)
     writeSettings(state, project)
@@ -213,7 +282,7 @@ export const startIsolatedServer = async ({ repo, dist, state, project, port, fi
   if (opencodeBinary) env.OPENCODE_BINARY = opencodeBinary
   const sourceResolver = join(repo, "packages/web/scripts/register-server-sources.mjs")
   const preload = existsSync(sourceResolver) ? ["--import", pathToFileURL(sourceResolver).href] : []
-  const child = spawn(process.execPath, [...preload, join(repo, "packages/web/bin/cli.js"), "serve", "--port", String(port), "--foreground"], {
+  const child = launch(process.execPath, [...preload, join(repo, "packages/web/bin/cli.js"), "serve", "--port", String(port), "--foreground"], {
     cwd: project ?? join(state, "home"),
     env,
     // Its own process group, so stopping it stops the OpenCode it manages.
@@ -244,7 +313,7 @@ export const startIsolatedServer = async ({ repo, dist, state, project, port, fi
     await stop()
     throw new Error(`The server serves ${served} but ${dist} built ${built}; the page would not run this build.`)
   }
-  return { url, pid: child.pid, bundle, stop }
+  return { url, pid: child.targetPid ?? child.pid, bundle, stop }
 }
 
 const parseArgs = (argv) => {
@@ -267,15 +336,18 @@ const parseArgs = (argv) => {
 
 const main = async () => {
   const options = parseArgs(process.argv.slice(2))
+  // main returns while the server is still listening. Shutdown exits after both children stop.
+  process.once("exit", await acquireMacHeavyJob("profile"))
   const state = join(options.root, "state")
   // The fixture log is opened before startServer creates anything under the
   // root, so a first run on a new --root needs the directory made here.
   mkdirSync(options.root, { recursive: true })
   if (options.fresh) restoreState(state, join(options.root, "seed"))
-  const fixture = await startFixture({ port: options.fixturePort, logFile: join(options.root, "fixture.log") })
+  const fixture = await startFixture({ port: options.fixturePort, logFile: join(options.root, "fixture.log"), launch: spawnProfileProcess })
   let server
   try {
     server = await startIsolatedServer({
+      launch: spawnProfileProcess,
       repo: options.repo, dist: options.dist, state, project: join(options.root, "project"),
       port: options.port, fixturePort: options.fixturePort, opencodeBinary: options.opencodeBinary,
       logFile: join(options.root, "server.log"),

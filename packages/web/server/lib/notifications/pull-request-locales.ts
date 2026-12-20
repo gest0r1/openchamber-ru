@@ -6,6 +6,7 @@ interface PullRequestNotificationTitles {
 }
 
 const titles: PullRequestNotificationTitles = {
+  ru: { merged: 'Изменения из PR приняты', closed: 'PR закрыт', removed: 'PR удалён из очереди на слияние', 'checks-failed': 'Проверки PR не прошли' },
   en: { merged: 'Pull request merged', closed: 'Pull request closed', removed: 'Pull request no longer waiting to merge', 'checks-failed': 'Pull request checks failed' },
   de: { merged: 'Pull Request gemergt', closed: 'Pull Request geschlossen', removed: 'Pull Request wartet nicht mehr auf den Merge', 'checks-failed': 'Pull-Request-Prüfungen fehlgeschlagen' },
   fr: { merged: 'Pull request fusionnée', closed: 'Pull request fermée', removed: 'La pull request n\'attend plus la fusion', 'checks-failed': 'Échec des vérifications de la pull request' },
@@ -21,6 +22,8 @@ const titles: PullRequestNotificationTitles = {
   tr: { merged: 'Çekme isteği birleştirildi', closed: 'Çekme isteği kapatıldı', removed: 'Çekme isteği artık birleştirme beklemiyor', 'checks-failed': 'Çekme isteği denetimleri başarısız oldu' },
   ar: { merged: 'تم دمج طلب السحب', closed: 'تم إغلاق طلب السحب', removed: 'لم يعد طلب السحب ينتظر الدمج', 'checks-failed': 'فشلت فحوصات طلب السحب' },
   he: { merged: 'בקשת המשיכה מוזגה', closed: 'בקשת המשיכה נסגרה', removed: 'בקשת המשיכה כבר לא ממתינה למיזוג', 'checks-failed': 'בדיקות בקשת המשיכה נכשלו' },
+  it: { merged: 'Pull request unita', closed: 'Pull request chiusa', removed: 'La pull request non attende più il merge', 'checks-failed': 'Controlli della pull request non superati' },
+  gl: { merged: 'Pull request fusionada', closed: 'Pull request pechada', removed: 'A pull request xa non agarda a fusión', 'checks-failed': 'Fallaron as comprobacións da pull request' },
 };
 
 export const pullRequestNotificationTitle = (locale: string, event: PullRequestNotificationEvent) => (titles[locale] ?? titles.en)[event];

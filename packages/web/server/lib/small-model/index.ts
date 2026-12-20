@@ -8,12 +8,14 @@ import type { SmallModelRef } from './client.js';
 import type { ForwardedGenerationInput } from './contracts.js';
 import { readMergedSettingsSync } from '../settings/settings-files.js';
 import { asNonEmptyString } from '../shared/guards.js';
+import { buildSchemaInstruction, fittingChars, getModelInputCharBudget, getModelInputTokenCap, isInputOverflow, isProviderFailure } from './input-budget.js';
 import {
   findModelInfo,
   getConfiguredSmallModelRef,
   getDefaultModelInfo,
   getSmallModelClient,
   getTrustRefusal,
+  isModelMissingFromGlobalCatalog,
   listModelInfos,
   listProviderInfos,
 } from './client.js';
@@ -21,6 +23,7 @@ import {
 const DEFAULT_TIMEOUT_MS = 60_000;
 
 export interface GenerationOptions {
+  selection?: 'configured-only' | 'explicit-only';
   prompt: unknown;
   system?: unknown;
   maxOutputTokens?: unknown;
@@ -51,6 +54,7 @@ export interface DescribeOptions {
 }
 
 interface ResolutionOptions {
+  selection?: GenerationOptions['selection'];
   client: NonNullable<ReturnType<typeof getSmallModelClient>>;
   directory: string | undefined;
   model?: unknown;
@@ -145,21 +149,6 @@ const resolveModelVariant = (modelInfo: ModelInfo | null, variant: string | unde
   return variants.some((entry) => entry?.id === normalized) ? normalized : undefined;
 };
 
-const DEFAULT_CONTEXT_TOKENS = 64_000;
-const OUTPUT_RESERVE_TOKENS = 4_000;
-
-export const getModelInputCharBudget = ({ modelInfo, outputReserveTokens }: {
-  modelInfo: ModelInfo | null;
-  outputReserveTokens?: number | undefined;
-}) => {
-  const context = Number(modelInfo?.limit?.context);
-  const known = context > 0;
-  const contextTokens = known ? context : DEFAULT_CONTEXT_TOKENS;
-  const reserve = Number(outputReserveTokens) > 0 ? Number(outputReserveTokens) : OUTPUT_RESERVE_TOKENS;
-  const inputBudgetTokens = Math.max(1_000, contextTokens - reserve);
-  return { maxChars: inputBudgetTokens * 4, contextTokens, contextKnown: known };
-};
-
 const resolveOutputTokens = ({ modelInfo, maxOutputTokens }: {
   modelInfo: ModelInfo | null;
   maxOutputTokens: unknown;
@@ -170,22 +159,38 @@ const resolveOutputTokens = ({ modelInfo, maxOutputTokens }: {
   return limit > 0 ? Math.min(requested, limit) : requested;
 };
 
-const clampPromptToModelLimit = ({ prompt, modelInfo, providerID, modelID, onOverflow, outputReserveTokens }: {
+const inputTooLarge = (message: string, details: { providerID: unknown; modelID: unknown; requiredChars?: number; availableChars?: number }) =>
+  Object.assign(new Error(message), { statusCode: 413, code: 'context-too-small', ...details });
+
+const isInputTooLarge = (error: unknown): error is ReturnType<typeof inputTooLarge> =>
+  error instanceof Error && 'code' in error && error.code === 'context-too-small';
+
+const OVERFLOW_CLIPS = 3;
+const MIN_CLIPPABLE_CHARS = 200;
+const OVERFLOW_CLIP_SHARE = 0.75;
+
+const clampPromptToModelLimit = ({ prompt, around, modelInfo, providerID, modelID, onOverflow, outputReserveTokens }: {
   prompt: string;
+  around: string;
   modelInfo: ModelInfo | null;
   providerID: unknown;
   modelID: unknown;
   onOverflow: GenerationOptions['onOverflow'];
   outputReserveTokens: number | undefined;
 }) => {
-  const { maxChars } = getModelInputCharBudget({ modelInfo, outputReserveTokens });
+  const maxChars = fittingChars({
+    text: prompt,
+    around,
+    charBudget: getModelInputCharBudget({ modelInfo, outputReserveTokens }).maxChars,
+    tokenCap: getModelInputTokenCap(modelInfo),
+  });
   if (prompt.length <= maxChars) {
     return { prompt, truncated: false };
   }
-  if (onOverflow === 'error') {
-    throw Object.assign(
-      new Error(`Input is too large for ${providerID}/${modelID}: ${prompt.length} characters exceeds the ${maxChars} the model's context allows`),
-      { statusCode: 413, code: 'context-too-small', providerID, modelID, requiredChars: prompt.length, availableChars: maxChars },
+  if (onOverflow === 'error' || maxChars === 0) {
+    throw inputTooLarge(
+      `Input is too large for ${providerID}/${modelID}: ${prompt.length} characters exceeds the ${maxChars} the model's context allows`,
+      { providerID, modelID, requiredChars: prompt.length, availableChars: maxChars },
     );
   }
   return { prompt: `${prompt.slice(0, maxChars)}…`, truncated: true };
@@ -229,11 +234,17 @@ const pickSmallModel = (models: ModelInfo[], accept: (model: ModelInfo) => boole
   return null;
 };
 
-const resolveSmallModel = async ({ client, directory, model, variant, preferredProviderID, preferredModelID }: ResolutionOptions): Promise<ResolvedModel | null> => {
+const resolveSmallModel = async ({ client, directory, model, variant, preferredProviderID, preferredModelID, selection }: ResolutionOptions): Promise<ResolvedModel | null> => {
   const models = await listModelInfos(client, directory);
   const isCallable = ({ providerID, modelID }: { providerID: unknown; modelID: unknown }) => !isAnonymousZenModel(findModelInfo(models, providerID, modelID));
 
   const explicit = parseModelRef(isString(model) ? model : undefined);
+  if (selection === 'explicit-only' && (!explicit || !isCallable(explicit))) return null;
+  if (selection === 'configured-only') {
+    const settings = readSmallModelSettingsOverride();
+    const configured = settings ?? await getConfiguredSmallModelRef(client);
+    return configured ? { ...configured, source: settings ? 'settings' : 'config' } : null;
+  }
   if (explicit && isCallable(explicit)) {
     const explicitVariant = asNonEmptyString(variant);
     if (explicitVariant) explicit.variant = explicitVariant;
@@ -294,9 +305,6 @@ const isLocalModelEndpoint = (modelInfo: ModelInfo | null) => {
 
 const JSON_FENCE = /^```(?:json)?\s*\n?([\s\S]*?)\n?```$/;
 
-const buildSchemaInstruction = (responseSchema: JsonValue) =>
-  `Reply with JSON matching this schema and nothing else: ${JSON.stringify(responseSchema)}`;
-
 const extractJsonText = (raw: string) => {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -310,12 +318,10 @@ const extractJsonText = (raw: string) => {
   }
 };
 
-const requestOptions = ({ timeoutMs, promptChars, signal }: {
-  timeoutMs: unknown;
-  promptChars: number;
+const requestOptions = ({ budgetMs, signal }: {
+  budgetMs: number;
   signal: AbortSignal | undefined;
 }) => {
-  const budgetMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : generationBudgetMs(promptChars);
   const deadline = AbortSignal.timeout(budgetMs);
   return {
     budgetMs,
@@ -324,23 +330,27 @@ const requestOptions = ({ timeoutMs, promptChars, signal }: {
   };
 };
 
-export async function generateSmallModelText({ prompt, system, maxOutputTokens, model, variant: requestVariant, directory: rawDirectory, preferredProviderID, preferredModelID, responseSchema, timeoutMs, signal, onOverflow = 'truncate' }: GenerationOptions) {
+export async function generateSmallModelText({ prompt, system, maxOutputTokens, model, variant: requestVariant, directory: rawDirectory, preferredProviderID, preferredModelID, responseSchema, timeoutMs, signal, onOverflow = 'truncate', selection }: GenerationOptions) {
   if (!isString(prompt) || !prompt.trim()) {
     throw Object.assign(new Error('prompt is required'), { statusCode: 400 });
   }
 
   const directory = isString(rawDirectory) ? rawDirectory : undefined;
-  const client = getSmallModelClient(directory);
+  const explicitBudget = Number(timeoutMs) > 0 ? Number(timeoutMs) : undefined;
+  const client = getSmallModelClient(directory, { signal, timeoutMs: signal ? explicitBudget : undefined });
   if (!client) throw noClientError();
+  signal?.throwIfAborted();
 
   const resolved = await resolveSmallModel({
     client,
     directory,
     model,
     variant: requestVariant,
+    selection,
     preferredProviderID,
     preferredModelID,
   });
+  signal?.throwIfAborted();
 
   if (!resolved) {
     throw Object.assign(
@@ -352,13 +362,21 @@ export async function generateSmallModelText({ prompt, system, maxOutputTokens, 
   }
 
   const models = await listModelInfos(client, directory);
+  signal?.throwIfAborted();
   const modelInfo = findModelInfo(models, resolved.providerID, resolved.modelID);
   const variant = resolveModelVariant(modelInfo, resolved.variant);
+  if (selection && (!modelInfo || !isUsableTextModel(modelInfo) || variant !== resolved.variant)) {
+    throw Object.assign(new Error('The selected model or variant is unavailable'), { statusCode: 404 });
+  }
 
   const outputTokens = resolveOutputTokens({ modelInfo, maxOutputTokens });
 
+  const systemText = isString(system) ? system.trim() : '';
+  const schemaText = responseSchema ? buildSchemaInstruction(responseSchema) : '';
+
   const clamped = clampPromptToModelLimit({
     prompt: prompt.trim(),
+    around: systemText + schemaText,
     modelInfo,
     providerID: resolved.providerID,
     modelID: resolved.modelID,
@@ -366,13 +384,10 @@ export async function generateSmallModelText({ prompt, system, maxOutputTokens, 
     outputReserveTokens: outputTokens,
   });
 
-  const sections = [];
-  if (isString(system) && system.trim()) sections.push(system.trim());
-  sections.push(clamped.prompt);
-  if (responseSchema) sections.push(buildSchemaInstruction(responseSchema));
-  const fullPrompt = sections.join('\n\n');
+  const withInstructions = (text: string) => [systemText, text, schemaText].filter(Boolean).join('\n\n');
+  let fullPrompt = withInstructions(clamped.prompt);
 
-  const generationOptions = requestOptions({ timeoutMs, promptChars: fullPrompt.length, signal });
+  const generationOptions = requestOptions({ budgetMs: explicitBudget ?? generationBudgetMs(fullPrompt.length), signal });
   const unavailableMessage = `Model unavailable: ${resolved.providerID}/${resolved.modelID}`;
 
   const deadlineError = (cause: unknown) => Object.assign(
@@ -381,12 +396,14 @@ export async function generateSmallModelText({ prompt, system, maxOutputTokens, 
   );
 
   const send = async () => {
+    generationOptions.signal.throwIfAborted();
     const model: NonNullable<ForwardedGenerationInput['model']> = { id: resolved.modelID, providerID: resolved.providerID };
     if (variant) model.variant = variant;
     const result = await client.experimental.generate.text(
       { prompt: fullPrompt, model },
       generationOptions,
     );
+    generationOptions.signal.throwIfAborted();
     return isString(result?.text) ? result.text : '';
   };
 
@@ -396,9 +413,34 @@ export async function generateSmallModelText({ prompt, system, maxOutputTokens, 
         return await send();
       } catch (error) {
         if (generationOptions.deadline.aborted) throw deadlineError(error);
+        signal?.throwIfAborted();
         const refusal = getTrustRefusal(error);
         if (refusal) throw refusal;
+        if (isProviderFailure(error) && isInputOverflow(error)) {
+          throw inputTooLarge(
+            `${resolved.providerID}/${resolved.modelID} refused the input because it is too long`,
+            { providerID: resolved.providerID, modelID: resolved.modelID },
+          );
+        }
         if (!isCatalogNotReady(error, resolved)) throw error;
+        if (
+          attempt === 1
+          && directory
+          && modelInfo
+          && hasCatalogErrorFields(error)
+          && error._tag === 'ModelNotFoundError'
+          && await isModelMissingFromGlobalCatalog(directory, resolved.providerID, resolved.modelID, generationOptions.signal)
+        ) {
+          throw Object.assign(
+            new Error(
+              `Model unavailable: ${resolved.providerID}/${resolved.modelID} is only configured in this project. `
+              + `Move the "${resolved.providerID}" provider to your global OpenCode config (~/.config/opencode/opencode.json) `
+              + 'or switch to the bundled OpenCode server.',
+            ),
+            { statusCode: 503, code: 'small-model-unavailable' },
+          );
+        }
+        if (generationOptions.deadline.aborted) throw deadlineError(error);
         if (attempt < unavailableRetryDelaysMs.length) {
           await delay(unavailableRetryDelaysMs[attempt], undefined, { signal: generationOptions.signal })
             .catch((delayError) => {
@@ -414,7 +456,21 @@ export async function generateSmallModelText({ prompt, system, maxOutputTokens, 
     }
   };
 
-  let text = await sendWithCatalogRetry();
+  const sendClippingOnOverflow = async () => {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await sendWithCatalogRetry();
+      } catch (error) {
+        const clippable = onOverflow === 'truncate' && clamped.prompt.length >= MIN_CLIPPABLE_CHARS;
+        if (!clippable || attempt >= OVERFLOW_CLIPS || !isInputTooLarge(error)) throw error;
+        clamped.prompt = `${clamped.prompt.slice(0, Math.floor(clamped.prompt.length * OVERFLOW_CLIP_SHARE))}…`;
+        clamped.truncated = true;
+        fullPrompt = withInstructions(clamped.prompt);
+      }
+    }
+  };
+
+  let text = await sendClippingOnOverflow();
 
   if (responseSchema) {
     let json = extractJsonText(text);
@@ -506,6 +562,7 @@ export async function describeSmallModel({ directory: rawDirectory, preferredPro
     hasLogin,
     localEndpoint: isLocalModelEndpoint(modelInfo),
     inputCharBudget: maxChars,
+    inputTokenCap: getModelInputTokenCap(modelInfo),
     contextTokens,
     contextKnown,
     outputTokens: Number(reserveTokens) > 0 ? Number(reserveTokens) : null,

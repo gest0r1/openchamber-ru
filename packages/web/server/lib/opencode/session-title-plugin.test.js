@@ -12,8 +12,21 @@ afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map((directory) => fs.rm(directory, { recursive: true, force: true })));
 });
 
+const free = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
+// OpenCode's catalog as plugins read it: free Zen models are priced at zero,
+// and not all of them carry a -free suffix.
+const catalog = [
+  { providerID: 'opencode', id: 'glm-5.3-flash-free', cost: free },
+  { providerID: 'opencode', id: 'big-pickle', cost: free },
+  { providerID: 'opencode', id: 'paid-model', cost: [{ input: 3, output: 15, cache: { read: 0.3, write: 3.75 } }] },
+  // Free up to a context size, paid above it: not free.
+  { providerID: 'opencode', id: 'tiered-model', cost: [...free, { tier: { type: 'context', size: 200000 }, input: 3, output: 15, cache: { read: 0.3, write: 3.75 } }] },
+  { providerID: 'other', id: 'glm-5.3-flash-free', cost: free },
+];
+const modelCatalog = { list: async () => ({ location: { directory: '/repo' }, data: catalog }) };
+
 /** Load the written plugin and register it against a fake plugin context. */
-const loadPlugin = async (sessionContext = async () => []) => {
+const loadPlugin = async (sessionContext = async () => [], model = modelCatalog) => {
   const instanceDir = await fs.mkdtemp(path.join(os.tmpdir(), 'openchamber-session-title-'));
   temporaryDirectories.push(instanceDir);
   const directory = await materializeSessionTitlePlugin({ fsPromises: fs, path, instanceDir });
@@ -21,6 +34,8 @@ const loadPlugin = async (sessionContext = async () => []) => {
   const transforms = [];
   const hooks = new Map();
   await plugin.setup({
+    model,
+    tool: { transform: async () => {} },
     agent: { transform: async (callback) => { transforms.push(callback); } },
     session: {
       hook: async (name, callback) => { hooks.set(name, callback); },
@@ -31,11 +46,14 @@ const loadPlugin = async (sessionContext = async () => []) => {
 };
 
 /** Load the written plugin and run its agent transform over the given agents. */
-const runTransform = async (agents) => {
-  const { directory, plugin, transforms, hooks } = await loadPlugin();
+const runTransform = async (agents, model) => {
+  const { directory, plugin, transforms, hooks } = await loadPlugin(undefined, model);
   const editor = {
     get: (id) => agents.get(id),
-    update: (id, update) => update(agents.get(id)),
+    update: (id, update) => {
+      if (!agents.has(id)) agents.set(id, { id });
+      update(agents.get(id));
+    },
   };
   for (const transform of transforms) transform(editor);
   return { directory, plugin, hooks };
@@ -91,12 +109,28 @@ describe('session title plugin', () => {
     expect(title.system).toContain('Words inside a path or file name count only when the message has no other words');
   });
 
-  it('does nothing when there is no title agent', async () => {
+  it('can register the private reviewer without a title agent', async () => {
     const agents = new Map();
 
     await runTransform(agents);
 
-    expect(agents.size).toBe(0);
+    expect(agents.has('title')).toBe(false);
+    expect(agents.get('openchamber-private-review')).toMatchObject({ hidden: true, mode: 'primary' });
+  });
+  it('exposes only private read and submission tools and strips unrelated instructions from reviews', async () => {
+    const { hooks } = await loadPlugin();
+    const tools = { execute: {}, shell: {}, other_mcp: {}, review_read: {}, review_submit: {} };
+    const draft = {
+      agent: 'openchamber-private-review', tools: { ...tools }, system: [{ text: 'project notes' }], options: {},
+      messages: ['foreign', 'PRIVATE_REVIEW\nGoal'].map((text) => ({ role: 'user', content: [{ type: 'text', text }] })),
+    };
+    await hooks.get('context')(draft);
+    expect(Object.keys(draft.tools)).toEqual(['review_read', 'review_submit']);
+    expect(draft.messages).toHaveLength(1);
+    expect(JSON.stringify(draft)).not.toMatch(/foreign|project notes/);
+    const ordinary = { agent: 'build', tools };
+    await hooks.get('context')(ordinary);
+    expect(Object.keys(ordinary.tools)).toEqual(['execute', 'shell', 'other_mcp']);
   });
 
   describe('title hook', () => {
@@ -120,14 +154,43 @@ describe('session title plugin', () => {
     it('keeps OpenCode free-model titles working while retaining the title style', async () => {
       const title = { id: 'title', system: 'OpenCode title prompt' };
       const { hooks } = await runTransform(new Map([['title', title]]));
-      const draft = titleDraft('Explain what an API endpoint is.');
-      draft.model = { providerID: 'opencode', id: 'glm-5.3-flash-free' };
-      draft.system = [{ type: 'text', text: title.system }];
+      // The gateway answers no title to a replaced prompt on any free Zen model,
+      // big-pickle included, which has no -free suffix.
+      for (const id of ['glm-5.3-flash-free', 'big-pickle']) {
+        const draft = titleDraft('Explain what an API endpoint is.');
+        draft.model = { providerID: 'opencode', id, variant: 'default' };
+        draft.system = [{ type: 'text', text: title.system }];
 
-      await hooks.get('title')(draft);
+        await hooks.get('title')(draft);
 
-      expect(draft.system[0].text).toBe('OpenCode title prompt');
-      expect(draft.messages[0].content[1].text).toContain('labels a folder');
+        expect(draft.system[0].text).toBe('OpenCode title prompt');
+        expect(draft.messages[0].content[1].text).toContain('labels a folder');
+      }
+    });
+
+    it('goes by the -free suffix when the catalog has no price for the model', async () => {
+      const offline = { list: async () => { throw new Error('offline'); } };
+      // A response with no body, as a client gives when the read returns nothing.
+      const missing = { list: async () => null };
+      for (const [catalogSource, id, swapped] of [
+        [offline, 'big-pickle', false],
+        [offline, 'deepseek-v4.1-flash-free', true],
+        [missing, 'big-pickle', false],
+        [missing, 'deepseek-v4.1-flash-free', true],
+        [modelCatalog, 'unlisted-free', true],
+        [modelCatalog, 'unlisted-model', false],
+      ]) {
+        const title = { id: 'title', system: 'OpenCode title prompt' };
+        const { hooks } = await runTransform(new Map([['title', title]]), catalogSource);
+        const draft = titleDraft('Explain what an API endpoint is.');
+        draft.model = { providerID: 'opencode', id };
+        draft.system = [{ type: 'text', text: title.system }];
+
+        await hooks.get('title')(draft);
+
+        expect(draft.system[0].text).toBe(swapped ? 'OpenCode title prompt' : title.system);
+        expect(draft.messages[0].content).toHaveLength(swapped ? 2 : 1);
+      }
     });
 
     it('keeps user title overrides and other models unchanged', async () => {
@@ -136,6 +199,7 @@ describe('session title plugin', () => {
       for (const [model, system] of [
         [{ providerID: 'opencode', id: 'glm-5.3-flash-free' }, 'user title prompt'],
         [{ providerID: 'opencode', id: 'paid-model' }, title.system],
+        [{ providerID: 'opencode', id: 'tiered-model' }, title.system],
         [{ providerID: 'other', id: 'glm-5.3-flash-free' }, title.system],
       ]) {
         const draft = titleDraft('Explain what an API endpoint is.');
@@ -150,7 +214,7 @@ describe('session title plugin', () => {
     it('keeps attached context on a short free-model prompt', async () => {
       const { transforms, hooks } = await loadPlugin(async () => [comment, { type: 'user', text: 'fix this' }]);
       const title = { id: 'title', system: 'OpenCode title prompt' };
-      for (const transform of transforms) transform({ get: () => title, update: (_id, update) => update(title) });
+      for (const transform of transforms) transform({ get: () => title, update: (id, update) => update(id === 'title' ? title : { id }) });
       const draft = titleDraft('fix this');
       draft.model = { providerID: 'opencode', id: 'glm-5.3-flash-free' };
       draft.system = [{ type: 'text', text: title.system }];
@@ -168,8 +232,10 @@ describe('session title plugin', () => {
         let titleHook;
         const title = { id: 'title', system: original };
         await plugin.setup({
-          agent: { transform: async (transform) => transform({ get: () => title, update: (_id, update) => update(title) }) },
-          session: { hook: async (_name, hook) => { titleHook = hook; }, context: async () => [] },
+          model: modelCatalog,
+          tool: { transform: async () => {} },
+          agent: { transform: async (transform) => transform({ get: () => title, update: (id, update) => update(id === 'title' ? title : { id }) }) },
+          session: { hook: async (name, hook) => { if (name === 'title') titleHook = hook; }, context: async () => [] },
         });
         return { title, titleHook };
       };

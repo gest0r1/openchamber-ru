@@ -58,7 +58,10 @@ place of Next on the last step; `when`-gated fields join or leave the steps
 as answers change, an `external` field is an information step, Enter in a
 text box moves to the next step and Cmd/Ctrl+Enter submits. Submit is
 enabled only once every question is answered; a submit with a required
-question still open jumps to it. It shows the
+question still open jumps to it. A second press on a single question's
+chosen option clears it, a default option too, so the user can change their
+mind or answer through "Other" alone; options are toggle buttons
+(`aria-pressed`), not radios, because a radio does not uncheck. It shows the
 oldest pending form and counts the rest in its header. While the reader is
 away from the transcript's end (the scroll-to-bottom pill shows,
 `FormDockModeContext` from `ChatContainer` reads `reading`), the dock shrinks to its
@@ -110,7 +113,8 @@ loading session, an expanded composer and a pinned chat show the dock as
 before.
 
 On a phone the dock's body is clamped to the room above the keyboard
-(`useMobileAutocompleteMaxHeight`). iOS Safari raises the keyboard after the
+(`useMobileAutocompleteMaxHeight`), up to the top of `<main>`; the lead
+digest bound is `/btw`'s alone. iOS Safari raises the keyboard after the
 answer box takes focus, so the clamp shrinks the body under a box Safari has
 already revealed, and Safari does not reveal it again until the first
 keystroke. The dock therefore scrolls the focused field back into view
@@ -236,10 +240,21 @@ A read-only chat (a subagent session, an archived space) mounts no composer,
 so `ChatContainer` mounts `PermissionDock` and `FormDock` itself above the
 read-only banner. A subagent's requests then show in its own chat and in its
 parent's; both read the same store entries, so answering in one clears the
-other. The parent finds the subagent through the directory store's session
-list, which is why trimming that list never drops a session with a pending
-request and never drops the newest session first (session ids descend with
-time; the reducer trims by creation time).
+other. The parent follows session ancestry across directories. When the
+composer or transcript has two forms with the same ID, each card keeps its
+own session, answer draft and reply target.
+
+The read-only banner also carries, as its top rows, every composer row that
+says what the session waits on or runs (`ReadOnlySessionRows`: trust pause,
+worktree setup, goal, auto-review, PR watch, extension waits, background
+commands, the queue), the same components in the same order, because a lead's
+worker is read-only and still waits, and its own chat is where the user sees
+what it waits on and stops it. Rows that feed the next message (suggestion,
+done and review hints, the agent for the next message, reverted messages) stay
+out, and queued messages there offer reorder and remove but no Edit or Send:
+nobody writes into a session another agent runs until they take it over. A
+folder the banner already names (outside the project, or gone) hides the trust
+pause row, as the composer's folder-missing row does.
 
 The composer's top rows render inside the box and inside the mobile pill, so
 the surface stays one shape. Top to bottom: the session's folder being gone
@@ -252,9 +267,20 @@ so one wait shows one line, and appears only once the creation has taken
 review loop and, once it ends, its result until dismissed, a dispute unfolding in place (`AutoReviewStrip`), the pull requests the agent waits on with Stop watching, several collapsed into a count (`PullRequestWatchStrip`), background commands, a staged revert
 (`RevertedMessagesStrip`), the queue (`QueuedMessagesStrip`),
 the "looks done" hint or the review offer, the suggestion
-(`SessionSuggestionChip`). BTW hides all of them. A pending form, a nonempty
-queue, composer content and a new-session draft hide the suggestion; a
+(`SessionSuggestionChip`), and the agent notice. BTW hides the other top rows.
+A pending form, a nonempty queue, composer content and a new-session draft hide the suggestion; a
 new-session draft also hides the queue.
+
+The agent notice compares the prompt agent with the recorded agent for this
+composer's session. A direct send shows any switch it will carry. The main
+composer hides a transient mismatch while the global selection follows the
+record or restores the saved agent. A queued follow-up names the agent it carries
+when it captures a model and a matching pick that differs from the record.
+The notice is one line naming the agent, and nothing shows while the prompt
+agent matches the record. Magic prompt commands send the composer's agent.
+Shell, local actions, `/btw` handoff, and parallel launch hide the notice. With
+Auto, routing may replace the agent at send time, so the notice names only the
+composer's selected agent and promises nothing about the next message.
 
 A paused goal's row shows a hint ("Paused during chat") in place of the status
 word, because sending a message moves the chat on while the goal stays paused.
@@ -443,7 +469,10 @@ right edge lines up with the agent label in the row below. The pill's action
 row is built like the expanded footer (`h-12`, the attach button in
 `composer-mobile-actions` at a 10px inset, mic and Send in a `gap-x-1`
 group), so no icon moves across the swap with 32px buttons or on the 36px
-touch floor. It is drawn by `.oc-action-disc` in `design-system.css`: the
+touch floor. In both rows Send and Queue extend the hit area into the 4px
+gap and 12px of the end padding. It starts at the top of the 48px row and
+ends 3px before its bottom, where the agent picker starts. Stop keeps its
+own bounds. The disc is drawn by `.oc-action-disc` in `design-system.css`: the
 composer's text colour with the glyph cut out in the composer's own fill
 (`--oc-composer-foreground` over `--oc-composer-background`), flat, no ring
 or shadow. Disabled, it is a quiet tone step of the text colour with the
@@ -454,11 +483,18 @@ glyph in the muted text. Which glyph it shows:
   (`--status-error`) on the quiet disc (`data-idle`): a bright disc for the
   whole length of a run pulled the eye; the bare Stop shown beside
   Send (below) takes the same red square;
-- a turn running, input with content: Send again, taking the same path as
-  plain Enter under the follow-up setting: with Queue it queues and is
+- a turn running, input with content: the action takes the same path as
+  plain Enter under the follow-up setting: with Queue it shows the same
+  clock (`time`) as the queue row, queues the message and is
   labelled "Queue message", with Steer it steers into the running turn.
+  Steer, shell input, BTW, a waiting page and local or extension commands keep
+  the send arrow because the action does not queue there.
   Ctrl/Cmd+Enter sends now instead of the setting's choice, as it does for
-  Enter.
+  Enter;
+- a confirmed outage: the action is disabled. Send keeps the arrow and is
+  labelled "Reconnect to send", and Stop is labelled "Reconnect to stop". The
+  clock is not shown, because nothing can queue while the server is
+  unavailable. Reconnecting leaves the draft in the composer.
 
 A run stays stoppable with the draft intact. Whether double Escape
 (`abort_run`, `hooks/useComposerAbortEscape.ts`) reaches a composer's session
@@ -542,14 +578,24 @@ spacer height is the resting composer (the smallest height the
 slot has measured) plus an 80px gap, or the current height minus an 8px
 overlap into the gap, whichever is larger. With the last turn's own bottom
 padding the visible band at rest is about 104px. A row appearing inside the
-composer (suggestion, "looks done", background commands) or a few lines of
-text grow into the band without moving the transcript; growth past 88px
+composer (suggestion, "looks done") or a few lines of
+text grow into the band without moving the transcript; persistent session strips
+(`data-composer-persistent-rows`, such as background commands, waits, PR watch,
+goals, or queued messages) add to the resting height instead, so sending while one
+is open never triggers a 600 ms tail-spacer jump; growth past 88px
 (`FLOATING_COMPOSER_GROWTH_ALLOWANCE_PX`) pushes the transcript and keeps
 about 16px between the last row and the composer. While the session works,
 the composer gets no growth allowance and the spacer never drops below the
 current height plus the full gap: the floating status row and the live end
 fade sit in that gap, and a composer grown into it left the last line under
-the row. The rule and the resting
+the row. The hook computes that spacer itself from the measured slot
+(`workingTailInset`), never from a CSS var that is a frame stale. A send
+starts the work while the composer still holds the sent text or comment card,
+and the full-gap rule then raised the spacer for a moment before the composer
+shrank, so the transcript jumped up and back down. The extra a composer
+already has when work starts is carried and only shrinks with the composer;
+after 600 ms (`WORKING_RESERVE_SETTLE_MS` in `hooks/useComposerWorkingReserve.ts`) the carry is dropped, so a composer
+still grown (work started by something else) gets the full gap. The rule and the resting
 height per column live in `state/composerTailInset.ts`; the mobile morph uses
 the same rule to announce how far the transcript's end moves, which is less
 than the slot's height change whenever part of it is taken from the gap. While the slot is taller than at rest
@@ -558,7 +604,10 @@ composer is back at rest. Only the composer itself at its natural height sets
 the resting height: what stands in for it in the slot (a subagent's read-only
 banner, the mobile comment composer) carries `data-composer-transient`, and a
 slot the pill morph pins carries an inline height; both are shorter than the
-resting composer and, kept as the floor, left it "grown" until a reload. The hint lies under the latest answer's footer as an
+resting composer and, kept as the floor, left it "grown" until a reload. Before
+any composer was measured in the column, a transient slot is weighed against
+the default composer height, so a banner tall with wait rows still clears the
+transcript's end. The hint lies under the latest answer's footer as an
 overlay over this gap (`MessageBody`), taking no room, so its arrival and
 leaving move nothing (maintainer, 2026-10-29); a composer grown into the gap
 would cover it.
@@ -568,11 +617,11 @@ scroller made the GPU recomposite the whole transcript every frame). It reads
 `--chat-composer-inset` (plus the floating-panel clearance and, while the
 session works, the status row's height) through
 `--scroll-shadow-end-inset`, so a row that
-does reach the composer, as the newest lines of a live reply do while the
-follow glide is still catching up, dissolves above the box instead of being
-cut in half by its top edge. That inset applies only while a reply streams
+does reach the composer, as the newest lines of a live reply do while they
+grow in, dissolves above the box instead of being
+cut in half by its top edge. That inset applies only while a reply streams or the session retries,
 and the view follows it (`data-live-tail` on the chat column, set by
-`ChatContainer` from the timeline's `isFollowingProgrammatically`: no
+`ChatContainer` from the session status and the timeline's `isFollowingProgrammatically`: no
 scroll-to-bottom pill and no reader gesture); at rest and while the reader scrolls history the rows slide
 under the composer, which is what makes the composer read as
 floating. There the end fade is longer instead (`--scroll-shadow-end-size`):
@@ -621,7 +670,8 @@ render.
 
 ### Why a share waits for the draft to be the one on screen
 
-A share (the Android share intent) always opens a new-session draft of its own
+A share (Android's share intent, or the iOS share extension's inbox) always
+opens a new-session draft of its own
 (`openSharedFilesSession` in `apps/deepLinkNavigation.ts`) in the last-used
 project: the projects store's active project, which opening a session keeps
 current, or the first project when none is active. A project draft is listed in
@@ -692,6 +742,21 @@ first: the citation is inserted into the editor's document, which still holds
 the text from before the commit, and that document overwrites `composerText` on
 the next edit, so text set first is lost.
 
+### Why the Dictate quick action waits for its draft and starts through the mic event
+
+The app icon's Dictate action (a native shortcut request, never a link) opens
+a new-session draft and leaves `input-store.pendingDraftDictation`, addressed
+by that draft's id. `usePendingDraftDictation` starts recording from the
+unpinned composer only once it renders that draft: the request is set in the
+same turn the draft opens, so the composer can still be showing the session
+the user left, and recording there would make that session the dictation's
+origin. A request is taken once, and only by the composer showing its draft; a
+draft the user leaves before it renders never records. It sends the mic
+button's `openchamber:dictation-toggle` event marked `startOnly`, so it goes
+through the same capture owner, permission prompt and settings checks as a tap
+on the mic instead of a second way into `useDictation`, and it never confirms
+or sends a recording that is already running.
+
 ### Why the draft text lives outside React state
 
 As `ChatInput` state, every keystroke rendered the whole composer: about
@@ -708,6 +773,81 @@ and bumps `valueRevision` on `ComposerEditor`. The editor's `value` prop is
 current text; the revision makes the editor write a value equal to the one it
 last rendered with, which happens because typing no longer renders it (type
 after a render, then the app restores the text of that render).
+
+### Why a write during IME composition waits for its end and is not dropped
+
+Replacing the document while the browser composes interrupts the input method
+and moves the caret (#2527), so the editor never writes during a composition.
+It holds the write instead, as the change from the document it saw to the new
+value, maps that change through what the composition types, and applies it
+once the composition ends. A dropped write is gone for good: a failed send's
+text that comes back while the user types in Japanese would vanish with the
+next keystroke. Only a value that comes with a new `valueRevision` is held. A
+value without one is a render echoing text the editor has since moved past,
+and writing it after the composition would delete what was just typed. Editors
+that pass no revision drop a value set during a composition.
+
+The held write lands in CodeMirror's next measure, which first reads the DOM
+changes the composition left. A write before that read discards them, and
+Android Chrome reads them only a frame after `compositionend`, and an empty
+transaction reads them when a layout read ran the measure early. Until it
+lands, `composerText` follows the settled value, the document with the held
+write applied (`ComposerChange.settledValue`), and the send's snapshot reads
+the same value from the editor (`getSettledValue()`), and so does a command or
+skill preset. A Send, a queue write or a preset that comes while the editor
+still has a DOM change it has not read, such as the last character Android
+Chrome commits a frame before CodeMirror reads it, first waits for the next
+frame (`waitForPendingInput()`) and then starts again. CodeMirror holds such
+reads on purpose, for a pending Android key, Android Chrome's composition end
+and WebKit's replacement of a provisional word, and does them in a frame
+callback it adds when the change or its event arrives; the wait adds its own
+after them, and again after a `beforeinput`, `input` or `compositionend`
+event that comes while it waits; Chrome for Android announces Backspace only
+in `beforeinput`, before any DOM change. Forcing the read earlier, or counting on a measure, which a
+layout read can run early without the read, loses text. A preset whose draft is no longer on screen by then stops, and a
+Send whose editor goes away first stops and leaves the text in its draft. So a
+Send right after the composition carries the restored text, the draft store saves the draft
+with it when the user switches drafts or closes the composer, an app write
+made meanwhile builds on it, and after a switch what the input method types
+is not saved under the new draft.
+
+On iOS, tapping Send blurs the editor and commits the input method. A native
+keyboard-hide intent can arrive before the editor reads the committed text.
+Collapsing then unmounts the editor, so Send or Queue ends without acting.
+Both actions keep the editor mounted during that read. Native keyboard hide
+waits for the holds to end; hosted mobile uses the idle collapse after blur.
+
+A draft switch is held as the whole new draft, not as a change mapped through
+the composition: what the input method types after the switch belongs to the
+draft that was left, and mapped, its last word would land in the new one. The
+switch replaces the document when it lands and empties the undo history, the
+same as a switch outside a composition, so the text composed after the switch
+is dropped. Every later write in that composition replaces the document the
+same way.
+
+### Why a draft switch empties the undo history
+
+One CodeMirror view serves every session, so its undo history recorded the
+write that swapped one session's draft for another: Cmd+Z right after a switch
+put the previous session's text into this one, and walking undo and redo went
+through other sessions' drafts. `setMessage(text, { otherDraft: true })` bumps
+`historyRevision`, and the editor writes the text, then empties its history
+(`emptyUndoHistory`: CodeMirror keeps a history field through a reconfigure
+that still includes it, so the history compartment is reconfigured to nothing
+and back).
+The draft switch in `useComposerDraft` passes it, except when the draft on
+screen moves to a new identity (a new-session draft becoming its session, a
+`/btw` draft reaching its fork through `migrateDraft`), so undo of what was
+just typed survives. A parallel-composer variant passes it when it is added
+(the copy starts with the same text), switched to, or replaces the removed one
+on screen. The revision the history was last emptied for lives in the view
+store next to the retained view, so a remount (the mobile composer collapsing)
+still empties the history the view brought along. Every other app write (a
+completion, a chip, a restored send) stays in the history and undoes as an
+edit. Keeping one history per draft and swapping it on a switch was the
+alternative; CodeMirror can only restore a history by rebuilding the whole
+editor state, which a switch would then pay for, and undo of edits made before
+leaving a session is not something a user expects after coming back to it.
 
 A glass surface never carries its own shadow: the shadow sits on a wrapper
 (or the glass moves to an inner layer). Chromium grows a backdrop-filter
@@ -763,6 +903,9 @@ the row's head states the file and line it anchors to.
   responsible for rejecting an invalid path.
 - File identity includes a file URL's host. Dropped-path decoding alone loses
   that host and can merge different files.
+- A project-relative mention path ignores the case of a Windows drive letter.
+  One VS Code drop carries the same file as `c:\…` and `C:\…`, and both must
+  become the same mention.
 - The mobile comment engine clears the wrapper engine's active flag when it
   takes over, so an unmounted recording cannot keep the shell expanded.
 - A kept editor's compartments and callback ref outlive its component instance.
@@ -860,7 +1003,11 @@ the row's head states the file and line it anchors to.
   content below them. A cancelled exit leaves a popup that reopened mounted.
 - Non-interactive history-search padding retains field focus; otherwise a press
   inside the panel can close it before its pointer interaction finishes.
-- Mobile dictation submit holds the editor until send assembly settles. Expansion
+- An accepted mobile dictation submit holds the editor until send assembly
+  settles. Ordinary Send and Queue have separate holds while they read the
+  last editor input. Dictation cleanup can release only its own hold.
+  A native keyboard-hide intent waits for the last hold, and renewed editor
+  focus cancels that deferred collapse. Expansion
   and overlay-close focus holds bridge delayed React focus state, while the DOM's
   focused field prevents an idle collapse from unmounting an active editor.
 - Overlay close uses a count because portal nodes can still exist during layout
@@ -896,14 +1043,27 @@ the row's head states the file and line it anchors to.
 | `text.ts` | How inserted text meets the text already there |
 | `largeTextPaste.ts` | Detect large plain-text pastes, own the double-paste gesture, and build virtual `.txt` files |
 | `largeTextPasteOffer.ts` | Offer id begin/resolve for the choice above the composer, large paste or office documents (supersede + double-apply guards) |
+| `richTextPaste.ts` | Choose between the clipboard's Markdown, HTML and plain text, and convert HTML to Markdown (see Formatted paste) |
 
 `ChatInput.handlePaste` owns paste orchestration: URL-over-selection markdown
-links, clipboard files, and large plain-text pastes. Pasted, dropped and picked files
+links, formatted clipboards pasted as Markdown (Formatted paste), clipboard files, and large plain-text pastes. Pasted, dropped and picked files
 share `attachFilesWithCitation`: every file attaches and is cited in the draft
 as `[name]`; images get a generated unique name first, other files keep their
 own name and are cited only after they attached. Pickers allow all file types;
 binary formats no model reads stay local chips and become path notes at Send. A copied file's filename text
 is suppressed so only the citation lands in the draft.
+
+The mobile attachment sheet lists **Take photo** first, before **Attach
+files**. The camera action opens a single-image capture input during the
+tap. That input and the general file input stay outside the
+sheet and the two composer variants so closing or swapping them does not
+detach a picker before it returns. The photo uses the regular attachment
+intake only if the draft and runtime that opened the picker still own the
+composer's attachment slot. A new standalone Chat can reuse that slot, so the
+picker also checks the draft's own ID. The draft holds a copy of the photo's
+bytes, not the picked file: the Android app deletes the camera's file once the
+picker releases it (`lib/nativeCameraCaptures.ts`, after the copy or after a
+dropped photo).
 
 ### Attachments are chips in the text
 
@@ -943,7 +1103,9 @@ caret). There are no thumbnails above the input.
   (`MessageFilesDisplay`, compact) of tiles of one height, images as
   thumbnails and files as small pages: the name on up to two lines, then the
   type and the size when the part carries it, scrolled sideways when they
-  do not fit. Everything else the message carries is its chip in the text.
+  do not fit. A visible prose chip that opens a non-image file replaces its
+  tile. Images keep their thumbnails, and a citation clipped by collapse
+  leaves the file reachable from its tile.
 An Android image paste arrives from the input method rather than from a paste event, because
 a WebView declares no content types on its `EditorInfo` and the IME refuses the paste before
 the page can hear about it. The Capacitor Android shell declares image content on the editor
@@ -956,7 +1118,7 @@ to read the declaration again when the composer takes focus, since the IME reads
 element takes focus and that can be before the report arrives. The paste handler re-checks
 focus as a backstop for that window. Every other runtime pastes images through `handlePaste` unchanged, and an IME
 without content insertion keeps refusing.
-With the profile setting `savePastedImagesAsFiles` on, pasted, dropped and
+With `attachmentSaveMode` set to `pasted-images` or `all`, pasted, dropped and
 picked images (`attachFilesWithCitation`, `attachFiles`) attach with an
 ordinary `[name]` citation and stay in the draft; nothing is written while the
 user composes. Send or Queue writes each into a new folder under OpenCode's own
@@ -964,6 +1126,10 @@ temp folder (`saveAttachmentsHeldForSend`, through
 `opencodeClient.writeOpenCodeTempFiles`: `GET /api/info` names the folder,
 `POST /api/experimental/fs/write` writes it), so the model, a subagent or a tool
 reads the file by path; OpenCode's agents may read that folder without asking.
+The legacy pasted-image choice maps to `pasted-images` or `none`. A value
+stored in `preferences.json` is converted before profile filtering and kept
+in that file on the next settings write. Older builds receive only the legacy
+image switch in both settings files: `all` falls back to saving images alone.
 `imageSaveModeForModel` picks one of three cases when the image lands. A model
 whose metadata lists no `image` input gets only the path note, since it could
 not read the attachment (#5087): the image is held with `saveOnSend:
@@ -975,7 +1141,7 @@ A HEIC the bundled decoder cannot read (Apple's HDR gain-map photos) goes as
 its path note only in both cases, since providers refuse HEIC image parts, and
 so does an image too large to attach inline (over 10 MB). A
 write that fails at Send stops the send with a toast naming the file and keeps
-the draft. With the setting off the image attaches as an image, and the send
+the draft. With both off the image attaches as an image, and the send
 step below covers a text-only model.
 The browser annotation screenshot and comment-field image pastes keep
 attaching. The bytes go through the active runtime's OpenCode route (the
@@ -1113,7 +1279,12 @@ copy.
   authority**, not the pattern. An unknown `/token` or `$token` stays plain
   prose, so `$5` is just money. The skill sigil also matches the yen and
   full-width dollar signs a CJK IME types for the Shift+4 key, so `¥5` is
-  money for the same reason.
+  money for the same reason. A skill name, and only a skill name, may carry
+  one `:` and dot-joined parts after it, because a skill an MCP server serves
+  is named `<server>:<skill>` (`docs:team.pdf`). A `:` or `.` with no letter
+  or digit after it ends the name, and a scanned `<a>:<b>` that is not a known
+  skill falls back to a known `<a>` (`resolveKnownName`), so `$deploy:prod`,
+  `$deploy.sh` and `/plan:details` keep meaning what they meant before.
 - `triggers.ts` — which picker a caret position asks for. Exactly one can be
   active, with precedence `command > skill > snippet > mention > emoji`. Commands open
   only on a `/` in the first column; skills open on `$` or its IME spellings at
@@ -1208,7 +1379,13 @@ DOM-only tests cannot verify these.
 
 `editor/` wraps CodeMirror. The document is a plain string: `getValue()` is
 exactly what gets sent, so nothing downstream serializes a rich document model
-back into a prompt.
+back into a prompt. `.cm-content` reserves a physical 12px right gutter inside
+`.cm-scroller` (wider than `OverlayScrollbar`'s 10px vertical thumb hit area) so
+RTL lines and full LTR lines stay clickable clear of the scrollbar; callers that
+frame the composer (`renderComposerForm`, `MobileCommentComposer`) keep their
+right host padding at 0 so the scrollbar sits in that gutter instead of inset
+over the text. `hostMouseDown` ignores presses on `[data-overlay-scrollbar-thumb]`
+so dragging the scrollbar leaves the caret where it is.
 
 ### Why word gestures share a script-aware boundary
 
@@ -1250,8 +1427,21 @@ snippets. A typed name no snippet answers to offers "Create #name" and, in the
 main composer, "Save draft as #name" with the draft minus the token being
 typed; once saved, that token leaves the draft. Every create row opens the
 quick dialog (`components/snippets/SnippetQuickCreateDialog.tsx`, mounted once
-per app shell) and never writes on its own, so Enter on `fix #42` cannot make
-a snippet. The same dialog backs "Save as snippet" on a user message.
+per app shell) and never writes on its own. The same dialog backs "Save as
+snippet" on a user message.
+
+Enter and Tab never reach a create row by default. With no snippet matching the
+typed name nothing is highlighted, and Enter or Tab closes the picker and does
+what it does without one: `give me #3` + Enter sends. The picker's
+`handleKeyDown` returns `false` for that case, and each host (the composer key
+handler, `useInlinePicker` for comment fields, the scheduled-task prompt) then
+runs its own Enter or Tab. A create row runs on a click, or on Enter or Tab
+after the arrow keys reached it; hovering it does not arm Enter.
+
+The picker can be turned off (Settings → Chat → Sending, `snippetPickerEnabled`,
+default on). Off, `#` opens no picker in the composer, comment fields or the
+scheduled-task prompt (`resolveAutocompleteTrigger` takes `snippetsEnabled`);
+typed snippet tokens still expand at send.
 
 Desktop comment fields in ordinary page DOM (chat quote comments, editing a
 pending comment above the composer) are `components/comments/CommentTextEditor`:
@@ -1281,16 +1471,26 @@ transcript and writes the cleaned text in batches: it inserts a paragraph `DIV`
 and keeps writing into that same `DIV`. Stock `@codemirror/view` reads the
 paragraph at once and replaces the `DIV` with its own line, so everything the
 keyboard writes after the first paragraph break lands in a detached node and
-never reaches the draft. A temporary Bun patch
-(`bun-patches/@codemirror%2Fview@6.43.15.patch`) reads such a paragraph one
-frame later, with the rest of its batch, and reads it early instead of dropping
-it when the editor updates, takes focus or reads its layout within that
-frame. It applies to every CodeMirror view on iOS, not only the composer. When
-bumping `@codemirror/view`,
-carry the patch over and rerun `editor/__tests__/iosNativeParagraph.test.ts`;
-remove it once a CodeMirror release fixes this. The upstream report is
+never reaches the draft. Since 6.44 `@codemirror/view` reads such a paragraph
+one frame later, with the rest of its batch, and reads it early when the editor
+updates within that frame. The patch at
+`bun-patches/@codemirror%2Fview@6.44.3.patch` preserves the paragraph when the
+editor takes focus or reads its layout within that frame. It applies to every
+CodeMirror view on iOS. When bumping `@codemirror/view`, port both the ESM and
+CommonJS hunks and update the versioned patch key in `package.json` and
+`bun.lock`. The Nix cache takes its patch keys from `package.json` and resolves
+packages from `bun.lock`. Run `editor/__tests__/iosNativeParagraph.test.ts` and
+check multi-paragraph dictation on an iPhone with the final build. Remove the
+patch once a CodeMirror release fixes this. The upstream report is
 https://code.haverbeke.berlin/codemirror/dev/issues/1780; CodeMirror's GitHub
 repositories are an archived mirror.
+
+### Why Enter in the snippet picker skips create rows and not picks the first row
+
+Agents ask users to choose `#1`, `#2` or `#3`, and people who never use snippets
+type those as replies. When Enter picked the first row, that reply opened the
+"Save draft as #3" dialog instead of sending. A matching snippet still takes
+Enter, since typing its name is a likely intent.
 
 ### Why patch CodeMirror and not work around it in the composer
 
@@ -1370,13 +1570,27 @@ Do not dilute it again or substitute the primary action color. Both composer
 caret paths follow the elevated field foreground; the file editor/terminal cursor
 color may belong to a different background. The iOS system overlay owns its visible selection fill.
 
-The content element keeps the existing correction policy: on in the mobile UI,
-off elsewhere. CodeMirror also reads the attribute and reverts Apple and
+The content element keeps the existing correction policy: on in the mobile UI
+and on Windows, off elsewhere. CodeMirror also reads the attribute and reverts Apple and
 Android's insert-period-on-double-space only when its value is exactly `off`.
 `editor/autocorrect.ts` uses the HTML standard's
 [ASCII case-insensitive `autocorrect` keywords](https://html.spec.whatwg.org/multipage/interaction.html#attr-autocorrect)
-to keep desktop word correction off while avoiding that CodeMirror-only
+to keep word correction off on desktop other than Windows while avoiding that CodeMirror-only
 revert. Its platform checks deliberately match CodeMirror's own browser flags.
+
+### Why Windows keeps autocorrect on
+
+Windows text suggestions on a physical keyboard replace a half-typed word by
+selecting it and inserting the suggestion. In a field with `autocorrect="off"`,
+which CodeMirror sets by default, Chromium on Windows shows the suggestion but
+drops that replacement; only next-word suggestions land (#7837). A plain
+`contenteditable` with the same attribute fails the same way, and a plain one
+without it works, so the attribute is the cause and EditContext is not:
+CodeMirror enables EditContext on Android only, whatever `EDIT_CONTEXT` says.
+Windows therefore gets `on`, the value a plain textarea has, and accepting a
+suggestion replaces the word as in other apps. The same holds for fields that
+pass no `autoCorrect` of their own, such as comments and the reference text
+editor: `ComposerEditor` defaults to `on` on Windows and `off` elsewhere.
 
 `composerLanguage.ts` retokenizes the whole document on every change. The
 composer holds a prompt, not a source file: it is short enough that a full pass
@@ -1481,7 +1695,7 @@ command can leave the queue untouched and delivery can take only part of it.
   (as `QueuedContextPart`s on the queue item), the server or the VS Code
   auto-send delivers them through `queuedContextToParts`, and editing the
   queued message puts them back. A queued message is placed as captured — its
-  mention, file mentions, and skill instruction were resolved when it was
+  mention, file mentions, and skill names were resolved when it was
   queued, never at delivery — and its context follows it before the next
   queued message.
 - **Skills named with `$name` are attached to the prompt, not hinted at.**
@@ -1490,7 +1704,12 @@ command can leave the queue untouched and delivery can take only part of it.
   `SkillMentions`, and `opencodeClient.sendMessage` maps each name to its
   OpenCode skill id (`GET /api/skill`; the id is the skill's folder and can
   differ from its frontmatter name) and sends them in the prompt's `skills`
-  field. OpenCode then loads each skill's content into that user message. It
+  field. It reads `GET /api/model/default` first: OpenCode's skill list does
+  not wait for a location's plugins and answers `[]` while a fresh location
+  (a new worktree, the first send after a restart) is still booting, which
+  silently turned the skill into the instruction, while the default-model read
+  waits for activation (up to OpenCode's 5 s; past that the send goes on as
+  before). OpenCode then loads each skill's content into that user message. It
   rides the prompt's delivery, so a new-session draft (after the session is
   created), a steer while the agent works and a `/btw` fork all activate the
   skill with their own message, never mid-turn. The separate
@@ -1502,9 +1721,15 @@ command can leave the queue untouched and delivery can take only part of it.
   these skills…") is per skill and never blocks the send: a name OpenCode
   does not list, a failed skill list, or a prompt rejected with
   `Skill not found` (resent once with the same message id, since preparation
-  fails before admission). Queued messages keep the instruction captured at
-  queue time, because the server and the VS Code auto-send deliver them
-  without the composer's registry. A `$skill` in a message that routes to
+  fails before admission). A queued message carries the skill names captured
+  at queue time (`QueuedMessage.skills`), and every delivery attaches them the
+  same way: a manual send through `buildOutgoingMessage`, the VS Code
+  auto-send through `sendMessage`, and the server queue by its own lookup
+  (`packages/web/server/lib/message-queue/DOCUMENTATION.md`). An instruction
+  alone is not enough: OpenCode keeps a skill with `disable-model-invocation`
+  out of the model's skill list, so the model answers that the skill does not
+  exist. A message queued by an older build still delivers its captured
+  instruction. A `$skill` in a message that routes to
   `session.command` (a leading `/command`) keeps the instruction too: that
   route takes no skill attachments. A hand-typed leading `/name` that matches
   a skill and no command still attaches the skill (`session-ui-store`), so the
@@ -1594,6 +1819,28 @@ command can leave the queue untouched and delivery can take only part of it.
   just opened must render in the same commit
   (`useShownSessionSelection`, see `sync/DOCUMENTATION.md`, "Session switch
   commit"): a deferred draft recorded the session still on screen (#6927).
+  The transcript stays in the visible composer when its draft identity matches
+  the origin, or when the composer still shows the new-session draft (same
+  draft id, same runtime) where recording started. A new-session draft's
+  identity includes its directory, so its identity alone makes a project or
+  Chat/Project switch of the same draft look like another composer (#7529).
+  Existing sessions and BTW match by identity only. Identity also counts for
+  drafts on its own because two Chat drafts share one slot. While the dictation
+  is pending, `useComposerDraft` reports the move that carries the draft's text
+  and the origin follows it, so opening another session after a move keeps the
+  transcript with the moved draft.
+  **Insert** adds the text to that composer. **Insert and send** captures the
+  identity on screen at confirmation: a draft moved before confirming sends to
+  the new project, and a draft moved between confirmation and the transcript
+  keeps the text unsent, because the user never confirmed sending it there. A
+  draft moved away and back in that time counts as moved. Opening another
+  session and returning does not, since the draft itself stayed put. The check
+  compares the origin record: each carried move replaces it, so it is read
+  before the transcript clears the origin.
+  The hook closes over the rendered identity: `useDictation` and
+  `ComposerDictation` keep their handlers in refs written after commit, so a
+  render that suspends or is deferred cannot change the target. VS Code has no
+  dictation (see `components/dictation/DOCUMENTATION.md`).
   The dictation shortcut starts in the focused composer's form, falling back
   to the main chat when no form has focus. Mobile mic triggers explicitly
   address their own form. One mounted dictation engine owns capture and
@@ -1601,6 +1848,10 @@ command can leave the queue untouched and delivery can take only part of it.
   that recording even if focus moves to the other chat. Idle and unmount
   release ownership. A mic in another composer cannot start a second capture
   or confirm the owner's recording.
+  Opening a session that cannot be prompted keeps the composer mounted and
+  hidden until its recording ends (see `../column/DOCUMENTATION.md`), so the
+  same origin rules apply there: a transcript finished in the read-only chat
+  goes to the origin's draft with the same toast.
 - `state/useDraftTarget.ts` — the draft can target a directory that does not
   exist yet (a worktree being created). It must survive not appearing in the
   branch list, or the selector snaps back to the project root mid-creation. A
@@ -1625,6 +1876,11 @@ command can leave the queue untouched and delivery can take only part of it.
   two seconds. The branch list's 30-second window has no timer of its own, so
   without these triggers a branch changed outside the app stayed on screen
   until the project changed.
+- Auto previews with the displayed model. A pending answer belongs to the
+  draft and target selection that asked for it. A later manual choice replaces
+  that selection. The pick holds no slot, so two drafts sent at once can both
+  land on a machine's last slot (known residual); agent-started Auto sessions
+  reserve theirs on the machine.
 - `ui/DraftTargetSelectors.tsx` owns the controlled project/worktree picker
   state and registers its application shortcuts locally. The desktop project
   picker is a searchable popup: it ranks the current projects with
@@ -1637,9 +1893,20 @@ command can leave the queue untouched and delivery can take only part of it.
   the popup opens upward with the search field at its bottom, next to the
   trigger, and the results above it. The side is chosen once per open
   (`usePopupSideOnOpen`, `components/ui/popup-side.ts`) and never flips while
-  open. The worktree picker remains a Select and follows the same rule, with
-  its items in the same order either way; mobile keeps its bottom sheets.
-  Both end with the two ways to make a worktree: **Quick worktree**
+  open. The desktop branch/worktree picker (`ui/DraftBranchPicker.tsx`) is the
+  same searchable popup: it ranks the project root, worktrees and isolated
+  spaces (or, with another machine selected, that machine's root and
+  worktrees) with `rankByQuery` over their labels, and keeps the query and the
+  active row transient: its panel mounts with the popup, so every opening,
+  the trigger or the `open_draft_worktree_picker` shortcut, starts with an
+  empty query and the selected directory as the active row. The results scroll
+  as one list and mount only the rows in view (`useVirtualRows`); the arrow
+  keys and Ctrl+N/P move through every result and scroll the active one into
+  view, and Enter picks the active result.
+  Quick worktree, New worktree… and New space sit outside the listbox, so they
+  stay reachable while filtering and Enter on them runs the action instead of
+  selecting the active row. Mobile keeps its bottom sheets.
+  Both offer the two ways to make a worktree: **Quick worktree**
   (`createWorktreeDraft`, auto-named, at once) and **New worktree…**, which
   opens `NewWorktreeDialog` for the draft's own project. `ChatInput` hosts
   that dialog, like the isolated-space one, because Timeline has no project
@@ -1652,6 +1919,33 @@ command can leave the queue untouched and delivery can take only part of it.
   draft target UI is mounted.
   Keyboard selection returns focus to the current form's composer, including
   when the selected value is unchanged.
+  The `open_draft_project_picker` shortcut opens the same popup and seeds the
+  active row from the committed project the way the trigger does, so Enter
+  without typing repeats it. The project name inside a new-session heading
+  is plain text: the picker row right under it is the one way to switch
+  projects. Both headings take the template from `useDraftHeading` and put
+  the name at its `{project}` placeholder, never at the first match in the
+  finished sentence.
+- The draft target row (machine, project, worktree) on both desktop and mobile
+  shows each picker's label whole or folds it to its icon; it never truncates
+  them together. `useFittingLabels` (`hooks/useFittingLabels.ts`) folds the
+  machine label first, then the branch, then the project, and brings a label
+  back, last folded first, once the row has room for it whole. Desktop caps a
+  label at 16rem; mobile marks the row as an `@container` and caps each label
+  at `min(16rem, 32cqw)` so one long name truncates to the row's own width
+  instead of folding every trigger on a narrow phone or beside an open sidebar.
+  The worktree's uncommitted-changes mark is a dot after the label; on desktop
+  its tooltip carries the explanation.
+
+### Why fold whole labels and not shrink every trigger
+
+Three shrinking triggers each cut to a few letters ("This comp…",
+"bohda…") read worse than an icon with a chevron: the icon still says which
+picker it is, and the labels left are readable. Folded labels stay in the DOM
+as `sr-only`, so their full width is still measurable and the row knows when
+one fits again. Measuring waits while a trigger's width eases
+(`data-width-morphing`), so the easing frames never fold a second label.
+
 - `input/createComposerKeyHandler.ts` maps Ctrl+N/P to the active command, skill, snippet, or
   mention picker after its IME guard.
 
@@ -1762,9 +2056,19 @@ goes as its own context part (`sessionReferences.ts`, kinds `session` and
   read, so later edits survive. An id that was edited, now runs into the text
   around it, or names a session this server cannot read stays text, with no
   toast. Any other bare id, typed or inside longer text, is text.
+- Backspace right after a whole-session chip turns it into its bare id, caret
+  at the end (`unlinkSessionChipBeforeCaret` in `composerLanguage.ts`), so the
+  user sees the id and can edit it; the next Backspace deletes a character.
+  Delete, a selection and a message chip still remove the chip whole, and
+  Undo brings the chip back.
 - The text decides what is sent: each linked session or message once, in the
   order it appears; one deleted from the text is not sent. A link not read yet
   (typed by hand, or still loading) is read at send, so it never goes bare.
+  A bare `ses_…` id standing alone in prose (`findBareSessionIds` in
+  `lib/sessionLinks.ts`) is read at send the same way
+  (`sessionTargetsToRead`), without a toast: a session this server has goes as
+  its context part, any other id stays text. A failed read leaves the id as
+  text and the message still sends.
 - The model reads a session by name and id, with the note that the openchamber
   tool reads its messages: a whole session is too long to send. A message goes
   whole, with no cut, since the tool lists a session's latest messages but
@@ -1774,6 +2078,17 @@ goes as its own context part (`sessionReferences.ts`, kinds `session` and
   in Markdown mode through `MarkdownLink`), and open the session, or the
   session at that message, in the app. Mentions are not linked issues: sending
   one records nothing on the session.
+### Why Backspace unlinks a session chip instead of deleting it
+
+A chip hides its link, so one Backspace that took the whole reference left the
+user no way to see or fix the id short of retyping it. Unlinking first shows
+the id where the chip was. The bare id still reaches the model as the same
+context part: Backspace changes what the user sees, not what is sent. Since a
+draft is saved without the composer's read sessions, a bare id is read again at
+send, as a link is; otherwise a reload between Backspace and send would drop
+the reference. Message chips are left out because their bare form would drop
+the message.
+
 - VS Code keeps session links inert (its sessions live on its own OpenCode),
   so it offers neither the `@` sessions nor the chips.
 
@@ -1783,6 +2098,18 @@ A pasted link to an issue, change request or tracker item (`referenceLinks.ts`)
 is read the way the picker reads a chosen item (`resolveReferenceLink` in
 `components/references/resolveComposerReferences.ts`), through the project the
 picker uses, and then draws as a chip where it stands: its number and title.
+
+What the picker lists and a link is read through is the board's default for
+the session's folder (`useReferenceScope` in
+`components/references/useAttachReferences.ts`, over `useBoardRepository`):
+the folder itself when it is a repository, or every repository under it when it
+is not. In such a folder the picker lists them all together, as the board's
+**All repositories** does, and attaches each item through the repository it was
+listed from; a pasted link is read through the repository whose remote names it
+(`useFolderOfRepository`, the rule the board's links use), else through one on
+the link's host, the way a single repository reads an item of another one
+(`linkReadContext`). A folder that is a repository is never scanned for others:
+its submodules' links already read through it.
 
 - The text decides what is sent, as with session links: each linked item once,
   as the same context part the picker sends, and the session records it as a
@@ -1879,11 +2206,6 @@ chip's own remove button, shown on hover and always on a touch screen, drops
 only the screenshot: the row keeps its comment and selection, and its prompt
 says `Screenshot: not attached`.
 
-### Why a sent message keeps its image and file previews
-
-Every other attachment shows in a sent message only as its chip, but images
-and files keep their strip: people rely on the quick look at what they sent.
-
 ## Paste routing
 
 On Linux, a middle-click paste belongs to the editable field or terminal under
@@ -1894,6 +2216,130 @@ textarea count as one owner. For the composer, the capture moves CodeMirror's
 caret to the pointer; the browser and `ChatInput.handlePaste` still handle the
 text. Keyboard paste keeps the existing composer fallback and overlay rules.
 Other platforms do not use this routing.
+
+## Formatted paste
+
+When the clipboard holds a formatted version of the text, `ChatInput.handlePaste`
+pastes it as Markdown. `richTextPaste.ts` owns the choice and the conversion;
+`input/useComposerPaste.ts` owns the side effects around it. The converter returns
+`null` for every paste that stays as before, so `text/plain` goes in through the
+editor's own paste handler.
+
+What is kept: bold, italics, links, headings, bulleted and numbered lists
+(nested, Google Docs' flat lists, Word and Outlook list paragraphs), inline code,
+code blocks as fences, line breaks and paragraphs. A table that is not a
+spreadsheet becomes one tab-separated line per row of one-line cells, or the
+cells' blocks in order when a cell holds block content (layout tables in emails).
+Markdown tables, strikethrough, underline, blockquotes, colours, images and
+redirect wrappers around links are not converted.
+
+Which flavour wins, in this order: `vscode-editor-data` or an OpenChamber copy
+marker (the `data-openchamber-copy` attribute on a wrapper element in the parsed
+HTML) keep `text/plain`; a non-empty `text/markdown` is used as it is, also when the
+HTML next to it is too big to inspect or fails to parse; then `text/html` is converted; then
+`text/plain`. The paste stays as before when:
+
+- all visible text sits in code: `pre`, `code`, or an element whose inline style has
+  both `white-space: pre` or `pre-wrap` and the generic `monospace` family (VS Code
+  and terminals have both; Google Docs writes `pre-wrap` on every prose span and
+  has no monospace, so its text converts);
+- the HTML is a spreadsheet copy (a source marker and a body with no text outside
+  tables);
+- the result has no formatting beyond paragraphs and line breaks;
+- the HTML is longer than 10,000,000 characters, or longer than 2,000,000 once
+  `data:` URLs inside attribute values are left out, or has more than 50,000
+  elements, or the finished Markdown is longer than 2,000,000 characters (the size
+  checks come before any scan of the HTML and build no stripped copy; a separate,
+  larger work budget stops repeated re-indentation of deep lists);
+- the converter throws;
+- the words of the Markdown's own visible text differ from the words of `text/plain`,
+  letter case aside: a two-pointer walk lets the marker of a plain-text line be skipped,
+  and nothing else, and only where the converter emitted a list item (or a Word list
+  paragraph or list-numbered heading), or just after the trailing empty items it
+  trimmed from a list; a marker in a prose line is a word. A marker is a number, a roman numeral or a single letter followed
+  by `.` or `)` and whitespace, a bullet glyph (`•`, `·`, `▪`, `◦`, `§`, `*`, `-`, `–`)
+  followed by whitespace, or `o` followed by a tab or two spaces; a bare word such as
+  `I` is a word. A marker equal to the next visible word counts as the marker when the
+  same word follows it on the same plain line. The browser's plain text is the reference for word
+  boundaries, and Safari copies of Word lose the separator between two spans. A plain
+  text over 2,000,000 characters is not compared and wins;
+- the Markdown or the plain text starts with `!`: either would decide shell mode, and
+  the plain text keeps the command exact.
+
+Invariants:
+
+- One string drives every path of `handlePaste`: session link detection, the
+  large-paste check, the offer, attach-as-file (`pasted-context-N.txt` holds the
+  Markdown), inline, inline-double-paste and the image-plus-text attach. Only the
+  URL-over-selection link wrap reads `text/plain`.
+- The text that becomes `pasted-context-N.txt` goes through `withoutShareLinkKeys`
+  before the file is made, on every attach path. The draft keeps the key until the
+  share-link chip intake has read it.
+- A rich paste in the ordinary path runs `markFileMentionPasteSuppression()`,
+  `pastedSessionIds.expect()` and the reference-link read first, as a native paste
+  does, then `preventDefault()` and one `insertText(markdown, { paste: true })`.
+  That is one dispatch with the `input.paste` user event: one undo step, and
+  `fromPaste` is set for the double-paste gesture and pasted session ids. The
+  large-paste paths keep `insertTextAtSelection`.
+- A session link or share link becomes the bare URL, so the chip conversion that
+  runs on pasted text works unchanged, and counts as formatting so that a labelled
+  reference is not lost. A `text/markdown` payload gets the same treatment, unless
+  it holds a backtick or `~~~` anywhere: then its links stay as they are.
+- Shell mode (`!`) pastes `text/plain`.
+- Only `http` and `https` links that parse as URLs with a host, and valid `mailto`
+  links, keep their address; the text of any other link stays without it. A link
+  label escapes Markdown punctuation (backslash, backtick, emphasis, brackets) so
+  it shows literally, and its destination encodes backslashes, angle brackets and
+  parentheses.
+- The same style test that rejects an all-code paste recognizes code beside
+  prose: a block element with `white-space: pre`/`pre-wrap` and `monospace` becomes
+  a fenced code block, and an inline one an inline code span with its raw text.
+- Marks (bold, italics) are opened and closed where the text changes them, so an
+  unchanged outer mark stays open across an inner one; spaces stay outside the
+  markers, and a blank line, also one with only whitespace between its breaks, closes
+  every mark and the next paragraph opens it again.
+  Inline code keeps its text, spaces included, inside its delimiters and is never
+  trimmed with the prose.
+- Ordered numbers come from the source: a Word label's own number, `ol[start]`, or 1,
+  counted per level (a flat Docs child never takes its parent's number). Letters and
+  roman numerals are not kept. Independent ordered lists (a different `mso-list` id or
+  `lfo` at level 1, a source restart, a second `ol` whose `start` is not the number after
+  the last item emitted, trailing empty items trimmed) alternate the delimiter between
+  `.` and `)`, which is what makes a Markdown parser start a new list; a blank line
+  alone does not.
+- Word and Outlook list paragraphs become Markdown lists with children indented to the
+  parent marker's content column; a deeper item with another id stays nested. List
+  depth is clamped at 8, and the items below the clamp are kept as paragraphs.
+  Paragraphs between two items stay paragraphs and the numbering goes on.
+
+### Why the Markdown goes in through `preventDefault` and not a rewritten clipboard
+
+The browser gives a page no way to change what its native paste inserts, and
+CodeMirror's paste handler reads `text/plain`. The handler therefore inserts the
+Markdown itself, through the same editor handle as every other insertion, with an
+option that marks the dispatch as a paste. Rewriting `text/plain` on the event
+was weighed and rejected: the clipboard data of a paste event is read-only.
+
+### Why OpenChamber's own copies paste as they were copied
+
+Every path that puts rendered message HTML on the clipboard wraps it in
+`<span data-openchamber-copy>` (inline-only content) or `<div data-openchamber-copy>`
+(`markdown/copyMarker.ts`), after `normalizeMarkdownCopyContent`, which strips all
+`data-openchamber-*` attributes from the content it normalises. The desktop copy
+goes through the async clipboard, where Chromium cannot write `text/markdown`, so
+converting the rendered HTML back would lose tables, blockquotes and math that the
+Markdown source in `text/plain` still has. The marker makes the paste insert that
+`text/plain`. Other apps that receive the copy see one extra wrapper element.
+
+### Why Paste and Match Style is the plain-text paste
+
+A page only learns about the clipboard flavours the browser hands it, and the
+engines already bind a plain paste that gives the page `text/plain` alone:
+Ctrl+Shift+V on Windows and Linux, Cmd+Option+Shift+V on macOS. The desktop app
+adds a "Paste and Match Style" item to the right-click menu on every OS; it gets
+no accelerator, so the terminal's own Ctrl+Shift+V paste is untouched. The macOS
+Edit menu keeps its plain Paste, with no extra item. A settings toggle was weighed
+and not built.
 
 ## Input recall ownership
 
@@ -1934,11 +2380,21 @@ the frame's gap. Flex layout leaves the list the space remaining after the heade
 and hint; it has no minimum height that can push the search field above the chat.
 
 In session scope the composer merges two sources, oldest first: the visible
-transcript's user prompts (`useUserMessageHistory` in `sync-context.tsx`), so
+transcript's user prompts (`useTranscriptHistory` in `sync-context.tsx`), so
 sessions that predate the persisted store still recall, and the persisted
 session bucket, which adds attachments and keeps prompts a revert hid from the
 timeline. A prompt present in both collapses to the persisted entry. Global
-scope reads the persisted runtime bucket only.
+scope reads the persisted runtime bucket only. Shell mode never browses that
+list: it recalls the transcript's shell commands alone (`role: 'shell'`
+messages, text from `command`, no attachments), so commands and prompts stay
+apart in both directions. Commands come from the current session's loaded
+transcript only, which includes shell rows a fork copied from its parent; the
+origin of a command is not checked. The navigator identity carries the input mode, so switching modes
+resets the recall cursor instead of pointing it into the other list.
+`useComposerHistoryValues` rebuilds the browsed values only when the active
+mode's list changes: recall compares attachments by reference, so rebuilding
+the prompt values when a shell command arrives would move the cursor and drop
+an edit to a recalled prompt.
 
 ## BTW composer
 
@@ -2054,14 +2510,21 @@ one app-wide composer state is split per column:
   a prompt, such as "resolve in new session" from a git conflict, leaves the
   prompt while the column still shows the previous session, and taking it then
   would save it into that session's draft. Preset
-  submits, guest-issue attaches and pending composer references are main-chat
-  only. The mode says how the text meets the draft: `replace`, `append` (a
+  submits and pending composer references are main-chat only; a guest-issue
+  attach names the composer by session id (null for the main composer, its own
+  session for a pinned one), so a chip clicked in a pinned chat lands in that
+  pinned draft and waits for it when that composer is not on screen. The mode says how the text meets the draft: `replace`, `append` (a
   block on its own lines), `append-inline`, or `slash-command`, where the text
   is a command name the draft starts with and the rest of the draft becomes
   its argument (`withLeadingSlashCommand`; the command palette's extension
   commands). Taking one leaves shell mode. An expanded `/btw` fork leaves it
   pending for the parent, because the fork does not route extension commands
   and would send `/name` to its model as text.
+- **Machine extension text.** A Compose request waits for the editor showing
+  its runtime, machine directory and session or work draft. While `/btw` owns
+  the editor, another chat can receive text without replacing the parent's
+  pending request. Appends keep their order within a draft. A replacement
+  supersedes only that draft's text. Deleting the draft drops its pending text.
 - **Focus.** `focusChatInput()` focuses the main chat's composer and skips
   pinned ones; a chat focuses its own through `useChatColumnActions().focusInput`.
   A pinned composer takes focus on session entry only when the focus is
@@ -2228,6 +2691,20 @@ and the transcript stand on every frame of a keyboard open, and
 `profile:ios keyboard` times tap to keyboard. The simulator's timing is the
 Mac's, not the phone's.
 
+### Why the focused browser pin measures the composer slot
+
+On mobile draft pages and in Android browser chats, the focused normal-height
+form takes the horizontal overlap of its live `[data-composer-slot]` and the
+visual viewport. The slot still follows the column after the form becomes fixed,
+when measuring the form would read back its last pinned width. The viewport alone
+cannot account for the column's edges. Both measurements use physical horizontal
+coordinates in either direction.
+
+The form stays in normal flow until the overlap has usable width. Once pinned,
+a transient empty overlap keeps the last usable horizontal bounds, and vertical
+tracking continues. The pin applies both horizontal bounds before measuring
+height so the vertical position accounts for text rewrapping.
+
 ## Run in parallel
 
 The desktop model picker offers "Run on several models" right under Auto
@@ -2235,9 +2712,13 @@ The desktop model picker offers "Run on several models" right under Auto
 not a separate button: arrows and the pointer highlight it like Auto, and Enter
 runs it. On a new-session draft it turns the composer
 into parallel mode; elsewhere it opens a new draft in that mode with the typed
-text. The command palette and "Start new multi-run from this
-answer" reach the same mode through `useUIStore.requestParallelComposer`, which
-`useParallelComposer` consumes once. Mobile and BTW never enter it.
+text. The command palette, "Start new multi-run from this
+answer" and a saved plan's "Run on several models" reach the same mode through
+`useUIStore.requestParallelComposer`, which `useParallelComposer` consumes once.
+A request can ask for worktrees: the plan's run does, because the plan asks for
+one isolated attempt per model; a folder without git still drops them. The
+plan's request also names the plan, and a launch that created lanes links the
+first one to it. Mobile and BTW never enter it.
 
 The state lives in `parallel/useParallelComposer.ts`, local to `ChatInput`.
 The editor stays the one `ComposerEditor` and always shows the active variant's
@@ -2250,7 +2731,7 @@ lane) plus a summary button that opens the launch settings dialog: two fixed
 columns (where lanes work, base branch, setup | fusion, judge and its effort,
 prompt variants) where options that do not apply are disabled, not hidden, so
 the dialog keeps its size. Lanes share the project directory by default;
-worktrees are opt-in, and a tab row only
+worktrees are opt-in (on from the start for a plan's run), and a tab row only
 once there are two or more variants. Model pickers there render through a
 portal because the box clips its content; the footer drops the model button
 but keeps the agent picker (`ModelControls` with `agentOnly`), because every
@@ -2288,12 +2769,30 @@ found only when their text appears once in the message.
 
 A quote taken inside a page the agent showed (`openchamber_render`) has `page: { partId }` in its anchor: its text stream is the page's body, measured and re-found inside the page's frame. The layer does not paint those marks; it publishes them, asks for reveals and hears clicks through `message/pageQuoteBridge.ts` (see `message/parts/DOCUMENTATION.md`).
 
-The selection menu's thumbs-up attaches a normal `chat-quote` draft to the
-column's published comment scope, including an expanded BTW composer. Its
-comment uses the trimmed `selectionApprovalText` setting, falling back to
-`Sounds good`. Existing drafts, attachments and linked references stay in place;
+The selection menu's quick replies attach a normal `chat-quote` draft to the
+column's published comment scope, including an expanded BTW composer. Each
+button comes from the `selectionQuickReplies` setting and uses its own trimmed
+prompt as the draft comment; entries with a blank prompt render nothing. Existing
+drafts, attachments and linked references stay in place;
 the user sends them together through the normal Send action. The shortcut
 focuses the composer on desktop and does not request keyboard focus on mobile.
+
+## What a context row opens
+
+A review comment row's head opens what the comment was written on, through
+`components/comments/useOpenCommentSource.ts`; on the phone, where a tap on
+the row edits the comment, the collapsed row's label is that opener. A comment
+on uncommitted changes opens the file at its line (the Files drawer on the
+phone). A comment on a commit, a branch comparison or a change request opens
+that diff at the line, because the file on disk is another version. A comment on
+an earlier agent turn opens that turn's diff the way a turn's changed-file chip
+does; one on "Last turn" names no turn and gets no opener. The quoted code keeps
+its own behaviour: only a chat quote's reveals its source.
+
+The opener is withheld where the place cannot be shown: a branch comment while
+another branch is checked out, a comparison comment in VS Code, and any comment
+in the mini chat window, which has no file or diff viewer. A plan comment keeps
+no opener: its label is the plan document, which may not be a file yet.
 
 ## Mobile comment mode
 

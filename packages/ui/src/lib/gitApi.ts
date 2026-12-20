@@ -10,13 +10,12 @@ import { useConfigStore } from '@/stores/useConfigStore';
 import { getRegisteredRuntimeAPIs } from '@/contexts/runtimeAPIRegistry';
 import { runtimeFetch } from '@/lib/runtime-fetch';
 import { GitNetworkOperationRequestError } from './api/types';
-import { notifyGitStatusInvalidated } from './gitStatusInvalidation';
+import { runtimeStatusMutation } from './git-status/mutation';
 import type { SourceControlProviderDescriptor } from '@/lib/source-control/providers/descriptor';
 
 export type {
   GitRemote,
   MergeConflictDetails,
-  CommitFileDiffResponse,
 } from './api/types';
 
 const getRuntimeGit = () => {
@@ -25,12 +24,6 @@ const getRuntimeGit = () => {
 
 const unsupportedByRuntime = (operation: string): Promise<never> =>
   Promise.reject(new GitNetworkOperationRequestError('RUNTIME_UNSUPPORTED', `${operation} is not supported in this runtime`, 501));
-
-const runtimeStatusMutation = async <T>(directory: string, mutation: Promise<T>): Promise<T> => {
-  const result = await mutation;
-  notifyGitStatusInvalidated(directory);
-  return result;
-};
 
 const requestChatForceScrollBottom = (sessionId: string) => {
   if (typeof window === 'undefined') return;
@@ -757,14 +750,14 @@ async function teardownGitWorktree(
 export async function setGitWorktreeTitle(
   directory: string,
   title: string,
-  by: 'user' | 'agent' = 'user',
+  by: 'user' | 'agent' = 'user', session?: string,
 ): Promise<import('./api/types').GitWorktreeTitleResult> {
   const runtime = getRuntimeGit();
   if (runtime?.worktree?.setTitle) {
-    return runtime.worktree.setTitle(directory, title, by);
+    return runtime.worktree.setTitle(directory, title, by, session);
   }
   if (runtime) throw new Error('Renaming a worktree task is not available here');
-  return gitHttp.setGitWorktreeTitle(directory, title, by);
+  return gitHttp.setGitWorktreeTitle(directory, title, by, session);
 }
 
 export async function setGitWorktreePinned(
@@ -826,7 +819,7 @@ export const git = {
   },
 };
 
-export async function listGitStashes(directory: string): Promise<{ stashes: import('./api/types').GitStashEntry[] }> {
+export async function listGitStashes(directory: string): Promise<{ stashes: import('./api/types').GitStashEntry[]; hashActions?: import('./api/gitStash').GitStashHashActions }> {
   const runtime = getRuntimeGit();
   if (runtime) return runtime.listGitStashes(directory);
   return gitHttp.listGitStashes(directory);
@@ -846,13 +839,13 @@ export async function stashGitChanges(directory: string, options: { message?: st
 
 export async function applyGitStash(directory: string, options: { ref: string }): Promise<{ success: boolean; ref: string }> {
   const runtime = getRuntimeGit();
-  if (runtime) return runtimeStatusMutation(directory, runtime.applyGitStash(directory, options));
+  if (runtime) return runtimeStatusMutation(directory, runtime.applyGitStash(directory, options), true);
   return gitHttp.applyGitStash(directory, options);
 }
 
 export async function popGitStash(directory: string, options: { ref: string }): Promise<{ success: boolean; ref: string }> {
   const runtime = getRuntimeGit();
-  if (runtime) return runtimeStatusMutation(directory, runtime.popGitStash(directory, options));
+  if (runtime) return runtimeStatusMutation(directory, runtime.popGitStash(directory, options), true);
   return gitHttp.popGitStash(directory, options);
 }
 
@@ -860,16 +853,6 @@ export async function dropGitStash(directory: string, options: { ref: string }):
   const runtime = getRuntimeGit();
   if (runtime) return runtimeStatusMutation(directory, runtime.dropGitStash(directory, options));
   return gitHttp.dropGitStash(directory, options);
-}
-
-export async function createBranch(
-  directory: string,
-  name: string,
-  startPoint?: string
-): Promise<{ success: boolean; branch: string }> {
-  const runtime = getRuntimeGit();
-  if (runtime) return runtimeStatusMutation(directory, runtime.createBranch(directory, name, startPoint));
-  return gitHttp.createBranch(directory, name, startPoint);
 }
 
 export async function getGitLog(
@@ -941,62 +924,6 @@ export async function getGlobalGitIdentity(): Promise<import('./api/types').GitI
   const runtime = getRuntimeGit();
   if (runtime) return runtime.getGlobalGitIdentity ? runtime.getGlobalGitIdentity() : unsupportedByRuntime('getGlobalGitIdentity');
   return gitHttp.getGlobalGitIdentity();
-}
-
-export async function rebase(
-  directory: string,
-  options: { onto: string }
-): Promise<import('./api/types').GitRebaseResult> {
-  const runtime = getRuntimeGit();
-  if (runtime) return runtime.rebase ? runtimeStatusMutation(directory, runtime.rebase(directory, options)) : unsupportedByRuntime('rebase');
-  return gitHttp.rebase(directory, options);
-}
-
-export async function merge(
-  directory: string,
-  options: { branch: string }
-): Promise<import('./api/types').GitMergeResult> {
-  const runtime = getRuntimeGit();
-  if (runtime) return runtime.merge ? runtimeStatusMutation(directory, runtime.merge(directory, options)) : unsupportedByRuntime('merge');
-  return gitHttp.merge(directory, options);
-}
-
-export async function checkoutCommit(
-  directory: string,
-  hash: string
-): Promise<import('./api/types').CheckoutCommitResponse> {
-  const runtime = getRuntimeGit();
-  if (runtime) return runtime.checkoutCommit ? runtimeStatusMutation(directory, runtime.checkoutCommit(directory, hash)) : unsupportedByRuntime('checkoutCommit');
-  return gitHttp.checkoutCommit(directory, hash);
-}
-
-export async function cherryPick(
-  directory: string,
-  hash: string
-): Promise<import('./api/types').CherryPickResponse> {
-  const runtime = getRuntimeGit();
-  if (runtime) return runtime.cherryPick ? runtimeStatusMutation(directory, runtime.cherryPick(directory, hash)) : unsupportedByRuntime('cherryPick');
-  return gitHttp.cherryPick(directory, hash);
-}
-
-export async function revertCommit(
-  directory: string,
-  hash: string
-): Promise<import('./api/types').RevertCommitResponse> {
-  const runtime = getRuntimeGit();
-  if (runtime) return runtime.revertCommit ? runtimeStatusMutation(directory, runtime.revertCommit(directory, hash)) : unsupportedByRuntime('revertCommit');
-  return gitHttp.revertCommit(directory, hash);
-}
-
-export async function resetToCommit(
-  directory: string,
-  hash: string,
-  mode: 'soft' | 'mixed' | 'hard',
-  force?: boolean
-): Promise<import('./api/types').ResetToCommitResponse> {
-  const runtime = getRuntimeGit();
-  if (runtime) return runtime.resetToCommit ? runtimeStatusMutation(directory, runtime.resetToCommit(directory, hash, mode, force)) : unsupportedByRuntime('resetToCommit');
-  return gitHttp.resetToCommit(directory, hash, mode, force);
 }
 
 export async function validateWorktreeDirectory(directory: string, worktreeRoot: string): Promise<{

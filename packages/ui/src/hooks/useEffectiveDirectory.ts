@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { useChatSessionSelection } from '@/components/chat/chatColumnSession';
 import { useSessionUIStore, type NewSessionDraftState } from '@/sync/session-ui-store';
 import { useSessionWorktreeStore } from '@/sync/session-worktree-store';
@@ -8,6 +9,7 @@ import { getAllSyncSessionMap } from '@/sync/sync-refs';
 import { useDirectoryStore } from '@/stores/useDirectoryStore';
 import { getChatsRoot } from '@/lib/chatDirectories';
 import { useChatsRoot } from '@/hooks/useChatsRoot';
+import { useContextWindowStore } from '@/lib/contextWindow/store';
 
 type EffectiveDirectoryInputs = {
     currentSessionId: string | null;
@@ -52,8 +54,12 @@ const pickEffectiveDirectory = ({
     return fallbackDirectory ?? undefined;
 };
 
-export const useEffectiveDirectory = (): string | undefined => {
-    const { sessionId: currentSessionId, directory: selectedDirectory } = useChatSessionSelection();
+const useDirectoryOfSelection = (
+    currentSessionId: string | null,
+    selectedDirectory: string | null | undefined,
+    followWindow = true,
+): string | undefined => {
+    const followedDirectory = useContextWindowStore((s) => (followWindow ? s.followedDirectory : null));
     const newSessionDraft = useSessionUIStore((s) => s.newSessionDraft);
     const currentSessionDirectory = useSessionDirectory(currentSessionId);
     const worktreeAttachment = useSessionWorktreeStore((s) => currentSessionId ? s.getAttachment(currentSessionId) : undefined);
@@ -61,6 +67,7 @@ export const useEffectiveDirectory = (): string | undefined => {
     const fallbackDirectory = useDirectoryStore((s) => s.currentDirectory);
     const chatsRoot = useChatsRoot();
 
+    if (followedDirectory) return followedDirectory;
     return pickEffectiveDirectory({
         currentSessionId,
         newSessionDraft,
@@ -72,7 +79,31 @@ export const useEffectiveDirectory = (): string | undefined => {
     });
 };
 
+export const useEffectiveDirectory = (): string | undefined => {
+    const { sessionId, directory } = useChatSessionSelection();
+    return useDirectoryOfSelection(sessionId, directory);
+};
+
+export const useChatColumnPlace = (): { sessionId: string | null; directory: string | null } => {
+    const { sessionId, directory } = useChatSessionSelection();
+    const resolved = useDirectoryOfSelection(sessionId, directory, false);
+    return useMemo(() => ({
+        sessionId,
+        directory: directory ?? resolved ?? null,
+    }), [directory, resolved, sessionId]);
+};
+
+export const useChatColumnDirectory = (): string | undefined => useChatColumnPlace().directory ?? undefined;
+
+export const useVisibleDirectory = (): string | undefined => {
+    const sessionId = useSessionUIStore((s) => s.currentSessionId);
+    const directory = useSessionUIStore((s) => s.currentSessionDirectory);
+    return useDirectoryOfSelection(sessionId, directory);
+};
+
 export const resolveEffectiveDirectory = (): string | undefined => {
+    const followedDirectory = useContextWindowStore.getState().followedDirectory;
+    if (followedDirectory) return followedDirectory;
     const sessionUI = useSessionUIStore.getState();
     const currentSessionId = sessionUI.currentSessionId;
     const directoryState = useDirectoryStore.getState();
@@ -87,7 +118,9 @@ export const resolveEffectiveDirectory = (): string | undefined => {
             ? useSessionWorktreeStore.getState().getAttachment(currentSessionId)
             : undefined,
         worktreePath: currentSessionId ? sessionUI.worktreeMetadata.get(currentSessionId)?.path : undefined,
-        fallbackDirectory: directoryState.currentDirectory,
+        fallbackDirectory: currentSessionId
+            ? sessionUI.currentSessionDirectory ?? directoryState.currentDirectory
+            : directoryState.currentDirectory,
         chatsRoot: getChatsRoot(),
     });
 };

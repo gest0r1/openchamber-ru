@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
-import { Window, type Event as HappyEvent, type Node as HappyNode, type Range as HappyRange } from 'happy-dom';
+import { Window, type Element as HappyElement, type Event as HappyEvent, type Node as HappyNode, type Range as HappyRange } from 'happy-dom';
 
 import { locateChatQuote } from '@/lib/chatQuoteAnchor';
 
@@ -30,7 +30,23 @@ const BODY = '<p>Use <strong>bold</strong> text here.</p><p>fix it now</p><p>the
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 260));
 
-const mountPage = (answerState?: HtmlRenderAnswerState, body = BODY) => {
+// Timers the page script schedules run only when the test moves the clock.
+type ManualClock = ReturnType<typeof manualClock>;
+const manualClock = () => {
+    let now = 0;
+    const due: { at: number; run: () => void }[] = [];
+    return {
+        setTimeout: (run: () => void, delay = 0) => due.push({ at: now + delay, run }),
+        advance: (ms: number) => {
+            now += ms;
+            for (let next = due.findIndex((timer) => timer.at <= now); next !== -1; next = due.findIndex((timer) => timer.at <= now)) {
+                due.splice(next, 1)[0].run();
+            }
+        },
+    };
+};
+
+const mountPage = (answerState?: HtmlRenderAnswerState, body = BODY, clock?: ManualClock) => {
     const win = new Window({ url: 'http://localhost' });
     // What the page posted, as the host reads it, and as JSON.
     const reports: FrameReport[] = [];
@@ -73,7 +89,7 @@ const mountPage = (answerState?: HtmlRenderAnswerState, body = BODY) => {
         ResizeObserver: win.ResizeObserver,
         getComputedStyle: win.getComputedStyle.bind(win),
         requestAnimationFrame: win.requestAnimationFrame.bind(win),
-        setTimeout: win.setTimeout.bind(win),
+        setTimeout: clock ? clock.setTimeout : win.setTimeout.bind(win),
         clearTimeout: win.clearTimeout.bind(win),
         URL: win.URL,
     };
@@ -692,6 +708,129 @@ describe('the page scrollbar', () => {
     });
 });
 
+describe('clicking images inside a rendered page', () => {
+    const markLoaded = (img: HappyElement | null, loaded: boolean) => {
+        if (!img) return;
+        Object.defineProperty(img, 'complete', { value: loaded, configurable: true });
+        Object.defineProperty(img, 'naturalWidth', { value: loaded ? 800 : 0, configurable: true });
+    };
+
+    test('opens the clicked raster data image with the page gallery, skipping interactive, remote, hidden, and unloaded images', () => {
+        const body = [
+            '<img id="a" src="data:image/png;base64,AA==" alt="First shot" />',
+            '<a href="https://example.test"><img id="linked" src="data:image/png;base64,AA==" alt="Link" /></a>',
+            '<button type="button"><img id="btn" src="data:image/png;base64,AA==" alt="Btn" /></button>',
+            '<div class="oc-option"><img id="opt" src="data:image/png;base64,AA==" alt="Opt" /></div>',
+            '<div role="option"><img id="aria-opt" src="data:image/png;base64,AA==" alt="Picker" /></div>',
+            '<div role="radio"><img id="aria-radio" src="data:image/png;base64,AA==" alt="Radio" /></div>',
+            '<div role="tab"><img id="aria-tab" src="data:image/png;base64,AA==" alt="Tab" /></div>',
+            '<div tabindex="0"><img id="focus-card" src="data:image/png;base64,AA==" alt="Card" /></div>',
+            '<img id="remote" src="https://example.test/remote.png" alt="Remote" />',
+            '<img id="hidden" aria-hidden="true" src="data:image/png;base64,AA==" alt="Hidden" />',
+            '<img id="broken" src="data:image/png;base64,AA==" alt="Broken" />',
+            '<img id="b" src="data:image/webp;base64,UklGRg==" title="Second shot" />',
+        ].join('');
+        const page = mountPage(undefined, body);
+        const { win } = page;
+        for (const id of ['a', 'linked', 'btn', 'opt', 'aria-opt', 'aria-radio', 'aria-tab', 'focus-card', 'remote', 'hidden', 'b']) {
+            markLoaded(win.document.getElementById(id), true);
+        }
+        markLoaded(win.document.getElementById('broken'), false);
+
+        const openImageReports = () => page.reports.filter((report) => report?.kind === 'open-image');
+
+        for (const id of ['linked', 'btn', 'opt', 'aria-opt', 'aria-radio', 'aria-tab', 'focus-card', 'remote', 'hidden', 'broken']) {
+            win.document.getElementById(id)?.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+        }
+        expect(openImageReports()).toEqual([]);
+
+        win.document.getElementById('b')?.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+        expect(openImageReports()).toEqual([{
+            kind: 'open-image',
+            images: [
+                { src: 'data:image/png;base64,AA==', title: 'First shot' },
+                { src: 'data:image/webp;base64,UklGRg==', title: 'Second shot' },
+            ],
+            index: 1,
+        }]);
+    });
+
+    test('respects defaultPrevented from page click handlers on img, document, and window, and stopPropagation', () => {
+        const page = mountPage(undefined, '<img id="pic" src="data:image/png;base64,AA==" alt="Custom" />');
+        const { win } = page;
+        const pic = win.document.getElementById('pic');
+        markLoaded(pic, true);
+        expect(win.document.documentElement.hasAttribute('data-oc-image-preview')).toBe(true);
+
+        const openReports = () => page.reports.filter((report) => report?.kind === 'open-image');
+        const clickPic = () => pic?.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+
+        const prevent = (event: HappyEvent) => event.preventDefault();
+        const stop = (event: HappyEvent) => event.stopPropagation();
+
+        pic?.addEventListener('click', prevent);
+        clickPic();
+        pic?.removeEventListener('click', prevent);
+        expect(openReports()).toEqual([]);
+
+        win.document.addEventListener('click', prevent);
+        clickPic();
+        win.document.removeEventListener('click', prevent);
+        expect(openReports()).toEqual([]);
+
+        win.addEventListener('click', prevent);
+        clickPic();
+        win.removeEventListener('click', prevent);
+        expect(openReports()).toEqual([]);
+
+        pic?.addEventListener('click', stop);
+        clickPic();
+        pic?.removeEventListener('click', stop);
+        expect(openReports()).toEqual([]);
+
+        clickPic();
+        expect(openReports()).toHaveLength(1);
+    });
+
+    test('does not open a clicked image removed by the page click handler', () => {
+        const page = mountPage(undefined, '<img id="pic" src="data:image/png;base64,AA==" />');
+        const { win } = page;
+        const pic = win.document.getElementById('pic');
+        if (!pic) throw new Error('Expected image');
+        markLoaded(pic, true);
+        pic.addEventListener('click', () => pic.remove());
+
+        pic.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+
+        expect(page.reports.filter((report) => report?.kind === 'open-image')).toEqual([]);
+    });
+
+    test('registers a direct click listener on initial and dynamically loaded images for Mobile WebKit taps', () => {
+        const page = mountPage(undefined, '<img id="init" src="data:image/png;base64,AA==" alt="Initial" />');
+        const { win } = page;
+        const registered: string[] = [];
+        const proto = win.HTMLImageElement.prototype;
+        const originalAdd = proto.addEventListener;
+        const addSpy: typeof originalAdd = function addSpy(this: typeof proto, type, listener, options) {
+            if (type === 'click') registered.push(this.id);
+            return originalAdd.call(this, type, listener, options);
+        };
+        proto.addEventListener = addSpy;
+        try {
+            win.document.dispatchEvent(new win.Event('DOMContentLoaded'));
+            const dynamicImg = win.document.createElement('img');
+            dynamicImg.id = 'dyn';
+            dynamicImg.setAttribute('src', 'data:image/png;base64,AA==');
+            win.document.body.append(dynamicImg);
+            dynamicImg.dispatchEvent(new win.Event('load'));
+            expect(registered).toContain('init');
+            expect(registered).toContain('dyn');
+        } finally {
+            proto.addEventListener = originalAdd;
+        }
+    });
+});
+
 describe('a page that waits for an answer', () => {
     test('still submits beside the selection bootstrap, and settles on the host\'s reply', async () => {
         const page = mountPage({ waiting: true, answer: null });
@@ -731,5 +870,72 @@ describe('a page that waits for an answer', () => {
         const page = mountPage({ waiting: true, answer: null });
         expect(page.win.document.querySelector('[data-oc-decline]')).toBeNull();
         expect(page.reports.some((report) => report?.kind === 'decline-placed' && !report.placed)).toBe(true);
+    });
+});
+
+describe('a page whose own script throws', () => {
+    const scriptErrors = (page: ReturnType<typeof mountPage>) => page.reports.filter((report) => report?.kind === 'script-error');
+    const mount = (body: string) => {
+        const clock = manualClock();
+        return { page: mountPage({ waiting: true, answer: null }, body, clock), clock };
+    };
+    const throwInPage = (page: ReturnType<typeof mountPage>, message: string) => {
+        page.win.dispatchEvent(new page.win.ErrorEvent('error', { message }));
+    };
+    const load = (page: ReturnType<typeof mountPage>, clock: ManualClock) => {
+        page.win.dispatchEvent(new page.win.Event('load'));
+        clock.advance(0);
+    };
+    // Past the short wait a page gets to draw a late control.
+    const drawWait = 400;
+    const failure = 'Uncaught InvalidCharacterError: The string to be decoded is not correctly encoded.';
+
+    test('tells the host what it threw when it loads with nothing to answer with, and again when the host waits', () => {
+        const { page, clock } = mount('<main id="app"></main>');
+        throwInPage(page, failure);
+        load(page, clock);
+        clock.advance(drawWait - 1);
+        expect(scriptErrors(page)).toEqual([]);
+        clock.advance(1);
+        expect(scriptErrors(page)).toEqual([{ kind: 'script-error', errors: [failure] }]);
+
+        page.send(htmlRenderAnswerStateMessage({ waiting: false, answer: null }));
+        page.send(htmlRenderAnswerStateMessage({ waiting: true, answer: null }));
+        expect(scriptErrors(page)).toHaveLength(2);
+    });
+
+    for (const [control, body] of [
+        ['a button', '<button class="oc-button">Send</button>'],
+        ['an option tile', '<div class="oc-option">Red</div>'],
+        ['a link', '<a href="https://example.com">Open</a>'],
+    ]) {
+        test(`says nothing when it still shows ${control} to answer with`, () => {
+            const { page, clock } = mount(body);
+            throwInPage(page, 'Uncaught ReferenceError: chart is not defined');
+            load(page, clock);
+            clock.advance(drawWait);
+
+            expect(scriptErrors(page)).toEqual([]);
+        });
+    }
+
+    test('says nothing when its script draws a button shortly after it loads', () => {
+        const { page, clock } = mount('<main id="app"></main>');
+        throwInPage(page, 'Uncaught ReferenceError: chart is not defined');
+        load(page, clock);
+        clock.advance(drawWait / 2);
+        page.win.document.getElementById('app')?.append(page.win.document.createElement('button'));
+        clock.advance(drawWait);
+
+        expect(scriptErrors(page)).toEqual([]);
+    });
+
+    test('says nothing about a throw after it loaded, as in a click handler', () => {
+        const { page, clock } = mount('<main id="app"></main>');
+        load(page, clock);
+        throwInPage(page, 'Uncaught Error: first click fails');
+        clock.advance(drawWait);
+
+        expect(scriptErrors(page)).toEqual([]);
     });
 });

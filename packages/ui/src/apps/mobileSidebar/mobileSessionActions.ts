@@ -1,11 +1,12 @@
 import { toast } from '@/components/ui';
 import { getDescendantIds } from '@/components/session/sidebar/list/sessionCollection';
-import { collectSessionSubtreeIds, runSessionSubtreeAction, type SessionSubtreeAction } from '@/components/session/sidebar/sessions/sessionSubtreeActions';
+import { resolveSessionSubtreeIds, runSessionSubtreeAction, type SessionSubtreeAction } from '@/components/session/sidebar/sessions/sessionSubtreeActions';
 import type { I18nKey, I18nParams } from '@/lib/i18n';
 import type { Session } from '@/lib/opencode/model';
 import { useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
 import { useProjectsStore } from '@/stores/useProjectsStore';
 import { useUIStore } from '@/stores/useUIStore';
+import { guardGuestPageLeave } from '@/lib/guests/page-dirty';
 import { setSessionWorkState } from '@/sync/session-actions';
 import { settleRunningOperatorChildren } from '@/sync/operator-children-done';
 import { setSessionPinList } from '@/sync/session-pins';
@@ -13,6 +14,7 @@ import { getSessionPinList } from '@/lib/sessionPins';
 import { DEFAULT_PIN_LIST } from '@/lib/sidebarSections';
 import { requestPinTo } from '@/components/session/sidebar/sections/sectionActions';
 import { useSessionUIStore } from '@/sync/session-ui-store';
+import { nestedLineageProject } from '@/sync/session-admission';
 import { getSessionDirectory } from '../mobileSessionFields';
 
 type Translate = (key: I18nKey, params?: I18nParams) => string;
@@ -26,19 +28,30 @@ const childrenOfActiveSessions = (): Map<string, Session[]> => {
   return children;
 };
 
-export const selectMobileSession = (session: Session, projectId: string | null, close: () => void): void => {
-  useUIStore.getState().closeMainSurfaces();
-  if (projectId) useProjectsStore.getState().setActiveProjectIdOnly(projectId);
-  void useSessionUIStore.getState().setCurrentSession(session.id, getSessionDirectory(session) || null);
-  close();
+export const openMobileSession = (sessionId: string, directory: string | null, projectId: string | null, close: () => void): void => {
+  guardGuestPageLeave(() => {
+    useUIStore.getState().closeMainSurfaces();
+    if (projectId && !(directory && nestedLineageProject(sessionId, directory))) useProjectsStore.getState().setActiveProjectIdOnly(projectId);
+    void useSessionUIStore.getState().setCurrentSession(sessionId, directory);
+    close();
+  });
 };
 
-export const runMobileSubtreeAction = (action: SessionSubtreeAction, session: Session, t: Translate): ReturnType<typeof runSessionSubtreeAction> => {
+export const selectMobileSession = (session: Session, projectId: string | null, close: () => void): void => {
+  openMobileSession(session.id, getSessionDirectory(session) || null, projectId, close);
+};
+
+export const runMobileSubtreeAction = async (action: SessionSubtreeAction, session: Session, t: Translate): ReturnType<typeof runSessionSubtreeAction> => {
+  const descendantIds = await resolveSessionSubtreeIds(session.id, getDescendantIds(childrenOfActiveSessions(), session.id), action === 'delete');
+  if (!descendantIds) {
+    toast.error(action === 'delete' ? t('sessions.sidebar.session.delete.error') : t('sessions.sidebar.session.archive.error'));
+    return { succeededIds: [], failedIds: [session.id] };
+  }
   const store = useSessionUIStore.getState();
   return runSessionSubtreeAction(
     action,
     session,
-    collectSessionSubtreeIds(session.id, getDescendantIds(childrenOfActiveSessions(), session.id), action === 'delete'),
+    descendantIds,
     { archiveSession: store.archiveSession, archiveSessions: store.archiveSessions, deleteSession: store.deleteSession, deleteSessions: store.deleteSessions },
     t,
   );
