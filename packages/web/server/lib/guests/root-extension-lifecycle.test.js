@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'vitest';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { installGuestFromGitSource, uninstallGuest } from './install.js';
@@ -50,7 +49,8 @@ describe.skipIf(!required)('P1 extension lifecycle under real service capabiliti
       OPENCHAMBER_ROOT_MODE: 'separated', OPENCHAMBER_CHILD_BOUNDARY_ACTIVE: '1',
       OPENCHAMBER_EXECUTION_UID: String(uid), OPENCHAMBER_EXECUTION_GID: String(gid),
     })) { previous[key] = process.env[key]; process.env[key] = value; }
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-extension-lifecycle-'));
+    // Only the disposable Git fixtures may be visible outside Vitest's private TMPDIR.
+    const dir = await fs.mkdtemp('/tmp/oc-extension-lifecycle-');
     await fs.chmod(dir, 0o755);
     const profile = path.join(dir, 'private-profile');
     const runtime = path.join(dir, 'runtime');
@@ -64,7 +64,7 @@ describe.skipIf(!required)('P1 extension lifecycle under real service capabiliti
     try {
       const first = await makeRemote(dir, 'p1-first', uid, gid);
       const second = await makeRemote(dir, 'server-browser', uid, gid);
-      const opts = { gitBinary, openchamberVersion: '2.8.0' };
+      const opts = { gitBinary, openchamberVersion: '2.11.0' };
       expect(await installGuestFromGitSource(first.repo, persistPath, opts)).toMatchObject({ ok: true });
       const firstGuest = await findInstalledGuest('p1-first', persistPath);
       expect(firstGuest).toBeTruthy();

@@ -5,8 +5,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { prepareGuestGitCheckout, validateGuestGitTree } from './root-guest-checkout.js';
 
-const fixture = async (run) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-git-boundary-'));
+const fixture = async (run, parent = os.tmpdir()) => {
+  const root = await fs.mkdtemp(path.join(parent, 'oc-git-boundary-'));
   try { await run(root); } finally { await fs.rm(root, { recursive: true, force: true }); }
 };
 
@@ -121,5 +121,7 @@ describe('P1 root extension checkout safety', () => {
         else process.env[name] = value;
       }
     }
-  }));
+  // Vitest's private TMPDIR cannot be traversed by nobody. Only this
+  // disposable fixture needs a parent shared across UIDs.
+  }, process.getuid?.() === 0 ? '/tmp' : os.tmpdir()));
 });
