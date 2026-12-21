@@ -25,6 +25,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  RELEASE_SOURCE: eddc916a80dccba4dcf2e1ea8ad4d2046b4a295c
   NODE_OPTIONS: --max-old-space-size=6144
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: short
@@ -46,13 +47,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ env.RELEASE_SOURCE }}
+      - name: Verify the requested 2.11.0 source on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$VERSION" = 2.11.0
+          test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$RELEASE_SOURCE"
       - name: Resolve immutable release request
         id: identity
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          SOURCE_SHA: ${{ env.RELEASE_SOURCE }}
           INPUT_VERSION: ${{ inputs.version }}
           REF_NAME: ${{ github.ref_name }}
         run: |
@@ -129,7 +140,7 @@ jobs:
           title=$(node scripts/changelog/release-notes.mjs "$VERSION" artifacts/release-notes.md)
           echo "name=OpenChamber v$VERSION: $title" >> "$GITHUB_OUTPUT"
 
-      - name: Point unpublished release tag at the requested source
+      - name: Check the release tag before staging assets
         if: ${{ github.event.inputs.dry_run != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -137,8 +148,8 @@ jobs:
           VERSION: ${{ steps.get_version.outputs.version }}
         run: |
           set -euo pipefail
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" >/dev/null 2>tag-error.log; then
-            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/v$VERSION" -f sha="$SOURCE_SHA" -F force=true >/dev/null
+          if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" --jq .object.sha 2>tag-error.log); then
+            test "$tag_sha" = "$SOURCE_SHA"
           elif ! grep -q 'HTTP 404' tag-error.log; then
             cat tag-error.log >&2; exit 1
           fi
@@ -483,6 +494,13 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$RELEASE_SOURCE"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq .target_commitish)" = "$RELEASE_SOURCE"
+          if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v2.11.0" --jq .object.sha 2>tag-error.log); then
+            test "$tag_sha" = "$RELEASE_SOURCE"
+          elif ! grep -q 'HTTP 404' tag-error.log; then
+            cat tag-error.log >&2; exit 1
+          fi
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
             -F draft=false \
             -f make_latest=true >/dev/null
