@@ -244,6 +244,7 @@ jobs:
           bun run prepare:opencode-server
           bun run verify:opencode-server
           bun run prepare:ripgrep
+          bun run build:notifier
 
       - name: Bundle main process
         working-directory: packages/electron
@@ -363,6 +364,7 @@ jobs:
           bun run prepare:opencode-server
           bun run verify:opencode-server
           bun run prepare:ripgrep
+          bun run build:notifier
           bun run bundle:main
           bun run rebuild:native
           node ./scripts/package.mjs --linux --${{ matrix.arch }} --publish=never

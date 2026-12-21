@@ -24,6 +24,17 @@ test('publication requires successful release creation and every platform depend
   }
 });
 
+for (const platform of ['windows', 'linux']) {
+  test(`${platform} release stages the native notification helper before packaging`, () => {
+    const commands = workflow.jobs[`build-desktop-electron-${platform}`].steps
+      .filter(step => step['working-directory'] === 'packages/electron' && step.run)
+      .flatMap(step => step.run.trim().split('\n').map(line => line.trim()));
+    const pack = commands.findIndex(command => command.startsWith('node ./scripts/package.mjs '));
+    assert.ok(pack >= 0);
+    assert.ok(commands.slice(0, pack).includes('bun run build:notifier'), 'missing notification helper build');
+  });
+}
+
 const identityStep = workflow.jobs['authorize-release'].steps.find(step => step.id === 'identity');
 for (const [state, expectedStatus, expectedProceed] of [
   ['draft', 0, 'true'], ['published', 0, 'false'], ['missing', 0, 'true'], ['unavailable', 1, null],
